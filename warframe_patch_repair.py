@@ -633,35 +633,35 @@ class OverallDownloadProgress:
             if self.files_total
             else "0 files"
         )
-        plain_prefix = f"[Download] {progress} | {speed_text} | {eta_text} | {file_text}"
+        plain_prefix = f"[Saving] {progress} | {speed_text} | {eta_text} | {file_text}"
         styled_prefix = (
-            f"[Download] {_color(progress, ANSI_CYAN, sys.stdout)} | "
+            f"[Saving] {_color(progress, ANSI_CYAN, sys.stdout)} | "
             f"{speed_text} | {eta_text} | {file_text}"
         )
 
         width = max(20, shutil.get_terminal_size((120, 24)).columns)
         max_width = max(1, width - 1)
         if len(plain_prefix) > max_width:
-            plain_prefix = f"[Download] {progress} | {speed_text} | {eta_text}"
+            plain_prefix = f"[Saving] {progress} | {speed_text} | {eta_text}"
             styled_prefix = (
-                f"[Download] {_color(progress, ANSI_CYAN, sys.stdout)} | "
+                f"[Saving] {_color(progress, ANSI_CYAN, sys.stdout)} | "
                 f"{speed_text} | {eta_text}"
             )
         if len(plain_prefix) > max_width:
-            plain_prefix = f"[Download] {progress} | {speed_text}"
+            plain_prefix = f"[Saving] {progress} | {speed_text}"
             styled_prefix = (
-                f"[Download] {_color(progress, ANSI_CYAN, sys.stdout)} | {speed_text}"
+                f"[Saving] {_color(progress, ANSI_CYAN, sys.stdout)} | {speed_text}"
             )
         if len(plain_prefix) > max_width and self.total > 0:
             percent = min(100.0, current * 100.0 / self.total)
             progress = f"{percent:.1f}%"
-            plain_prefix = f"[Download] {progress} | {speed_text}"
+            plain_prefix = f"[Saving] {progress} | {speed_text}"
             styled_prefix = (
-                f"[Download] {_color(progress, ANSI_CYAN, sys.stdout)} | {speed_text}"
+                f"[Saving] {_color(progress, ANSI_CYAN, sys.stdout)} | {speed_text}"
             )
         if len(plain_prefix) > max_width:
-            plain_prefix = f"[Download] {progress}"
-            styled_prefix = f"[Download] {_color(progress, ANSI_CYAN, sys.stdout)}"
+            plain_prefix = f"[Saving] {progress}"
+            styled_prefix = f"[Saving] {_color(progress, ANSI_CYAN, sys.stdout)}"
 
         self.line.render(styled_prefix, plain_prefix, force=force)
 
@@ -2853,14 +2853,14 @@ def download_asset(
                                     f"Manifest CDN size for {display_name} was "
                                     f"{_format_bytes(expected_size or 0)}, but the verified response was "
                                     f"{_format_bytes(len(body))}; the running total was adjusted.",
-                                    prefix="[Download]",
+                                    prefix="[Saving]",
                                 )
                         else:
                             print_warning(
                                 f"Manifest CDN size for {display_name} was "
                                 f"{_format_bytes(expected_size or 0)}, but the verified response was "
                                 f"{_format_bytes(len(body))}; the running total was adjusted.",
-                                prefix="[Download]",
+                                prefix="[Saving]",
                             )
                     return body, None, 200
                 # A successful HTTP response can still be truncated/corrupted in a
@@ -5032,13 +5032,13 @@ def run(
         f" | Workers: {active_download_workers}" if planned_download_files else ""
     )
     print(
-        f"[Plan] Asset CDN downloads: {planned_download_files} "
+        f"[Info] Asset CDN downloads: {planned_download_files} "
         f"{_plural(planned_download_files, 'file')} | "
         f"{_format_bytes(planned_download_bytes)}{plan_suffix}"
     )
     if openwf_objects:
         print(
-            "[Plan] Direct OpenWF 404 fallback objects are outside the manifest-size total; "
+            "[Info] Direct OpenWF 404 fallback objects are outside the manifest-size total; "
             "their sizes are known only if those fallback downloads are needed."
         )
 
@@ -5074,7 +5074,7 @@ def run(
         finally:
             overall_download_progress.finish()
         print(
-            f"[Download] Completed asset CDN data: "
+            f"[Saving] Completed asset CDN data: "
             f"{_format_bytes(overall_download_progress.completed)} / "
             f"{_format_bytes(overall_download_progress.total)} | "
             f"{overall_download_progress.files_completed}/"
