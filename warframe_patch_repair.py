@@ -10,6 +10,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -25,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, Iterable
 
 try:
     import google_crc32c as _google_crc32c  # type: ignore
@@ -187,6 +188,27 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
 def _utf16_units(value: str) -> int:
     return len(value.encode("utf-16-le")) // 2
 
+def _extended_windows_path(absolute: str) -> str:
+    """Convert a normalized absolute drive or UNC path to Win32 extended form."""
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    absolute = ntpath.normpath(absolute)
+    if absolute.startswith("\\\\.\\"):
+        raise RepairError("Windows device paths are not supported.")
+    drive, tail = ntpath.splitdrive(absolute)
+    if not drive or (not drive.startswith("\\\\") and not tail.startswith("\\")):
+        raise RepairError(f"Expected an absolute Windows filesystem path: {absolute}")
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+def _io_path(path: Path) -> Path:
+    # Prefix roots before recursive enumeration, not only individual writes:
+    # descendants may cross MAX_PATH even when the root itself is short.
+    if os.name == "nt":
+        return Path(_extended_windows_path(os.path.abspath(path)))
+    return path
+
 def _validate_windows_output_path(path: Path, *, label: str = "Output path") -> Path:
     """Validate the real Windows filesystem limits without imposing legacy MAX_PATH."""
     if os.name != "nt":
@@ -200,11 +222,14 @@ def _validate_windows_output_path(path: Path, *, label: str = "Output path") -> 
                 f"{label} component exceeds the Windows 255 UTF-16-unit limit: {part!r}"
             )
 
-    if _utf16_units(str(path)) > _WINDOWS_MAX_PATH_UTF16:
+    absolute = _io_path(path)
+    if _utf16_units(str(absolute)) > _WINDOWS_MAX_PATH_UTF16:
         raise RepairError(
             f"{label} exceeds the Windows path-length limit and cannot be used: {path}"
         )
-    return path
+    # Preserve ordinary short paths for direct helper callers. Roots of
+    # actual repair/extraction runs already use the extended form.
+    return absolute if _utf16_units(str(absolute)) >= 248 else path
 
 def _existing_disk_anchor(path: Path) -> Path:
     candidate = path
@@ -218,6 +243,10 @@ def _existing_disk_anchor(path: Path) -> Path:
 def _disk_volume_key(path: Path) -> str:
     if os.name == "nt":
         drive = path.drive
+        if drive.casefold().startswith("\\\\?\\unc\\"):
+            drive = "\\\\" + drive[8:]
+        elif drive.startswith("\\\\?\\"):
+            drive = drive[4:]
         return drive.casefold() if drive else str(path.anchor).casefold()
     try:
         return f"dev:{path.stat().st_dev}"
@@ -270,6 +299,34 @@ def _warn_low_disk_space(path: Path, free: int) -> None:
         warning=True,
     )
 
+def _require_free_space(path: Path, size: int, display: str, *, reserve: int = DISK_SAFETY_HEADROOM_BYTES) -> None:
+    """Fail before a known-size research/staging write if it will not fit."""
+    anchor = _existing_disk_anchor(path)
+    usage = shutil.disk_usage(anchor)
+    needed = size + reserve
+    if usage.free < needed:
+        raise RepairError(
+            f"Insufficient disk space for {display}: {_format_bytes(needed)} needed "
+            f"(including reserve), {_format_bytes(usage.free)} available on {anchor}."
+        )
+
+def _report_download_space(path: Path, size: int) -> None:
+    if size <= 0:
+        return
+    anchor = _existing_disk_anchor(path)
+    try:
+        free = shutil.disk_usage(anchor).free
+    except OSError as exc:
+        print_warning(f"Could not check planned download space: {exc}", prefix="[Disk]")
+        return
+    print(f"[Disk] Free: {_format_bytes(free)} | Planned CDN data: {_format_bytes(size)}")
+    if free < size + DISK_SAFETY_HEADROOM_BYTES:
+        print_warning(
+            "Planned downloads may exceed available space. Replacements can reclaim "
+            "space; individual writes still wait safely if the drive fills.",
+            prefix="[Disk]",
+        )
+
 def _is_disk_full_error(exc: OSError) -> bool:
     disk_errnos = {errno.ENOSPC}
     edquot = getattr(errno, "EDQUOT", None)
@@ -302,11 +359,11 @@ def _wait_for_disk_space(
                     f"but the volume capacity is only {_format_bytes(int(usage.total))}."
                 )
             if free >= needed:
-                if waiting and worker_progress is not None:
+                if waiting and (worker_progress is not None or not line.interactive):
                     _worker_message(f"[Resumed] Disk space available | {display_name}")
                 return
 
-            if not waiting and worker_progress is not None:
+            if not waiting and (worker_progress is not None or not line.interactive):
                 _worker_message(
                     f"[Waiting] {_format_bytes(needed)} needed / {_format_bytes(free)} available "
                     f"| Free disk space to continue | {display_name}"
@@ -337,7 +394,7 @@ def _wait_for_disk_space(
             line.finish()
 
 def _ensure_directory_with_disk_wait(path: Path, display_name: str) -> None:
-    _validate_windows_output_path(path, label="Output directory")
+    path = _validate_windows_output_path(path, label="Output directory")
     while True:
         _check_cancelled()
         try:
@@ -1428,6 +1485,7 @@ def cached_exe_type_tables(exe_path: Path, cache_dir: Path) -> tuple[ExeTypeTabl
         key = _type_cache_key(exe_path)
     except OSError:
         return extract_type_tables_from_exe(exe_path), False
+    cache_dir = _io_path(cache_dir)
     path = cache_dir / (key + ".json")
     try:
         return _read_type_cache(path, key), True
@@ -2726,27 +2784,24 @@ def manifest_files(content_root: Path) -> list[tuple[Path, re.Match[str]]]:
 
 def _stage_manifest_evidence(content_root: Path) -> tuple[tempfile.TemporaryDirectory[str], Path]:
     staging = tempfile.TemporaryDirectory(prefix="warframe_patch_repair_manifests_")
-    staged_root = Path(staging.name)
+    staged_root = _io_path(Path(staging.name))
     source_directory = content_root / "0"
     staged_directory = staged_root / "0"
     staged_directory.mkdir(parents=True, exist_ok=True)
 
-    if source_directory.is_dir():
-        try:
-            children = sorted(source_directory.iterdir(), key=lambda p: p.name.casefold())
-        except OSError as exc:
-            staging.cleanup()
-            raise RepairError(f"Could not enumerate {source_directory}: {exc}") from exc
-        try:
-            for path in children:
-                if not path.is_file():
-                    continue
-                if MANIFEST_RE.fullmatch(path.name) is None and H_CACHE_FILE_RE.fullmatch(path.name) is None:
-                    continue
-                shutil.copy2(path, staged_directory / path.name)
-        except OSError as exc:
-            staging.cleanup()
-            raise RepairError(f"Could not stage manifest evidence from {source_directory}: {exc}") from exc
+    try:
+        if source_directory.is_dir():
+            paths = [path for path in sorted(source_directory.iterdir(), key=lambda p: p.name.casefold())
+                     if (MANIFEST_RE.fullmatch(path.name) is not None
+                         or H_CACHE_FILE_RE.fullmatch(path.name) is not None) and path.is_file()]
+            if paths:
+                _require_free_space(staged_root, sum(path.stat().st_size for path in paths),
+                                    "temporary manifest staging")
+                for path in paths:
+                    shutil.copy2(path, staged_directory / path.name)
+    except BaseException:
+        staging.cleanup()
+        raise
 
     return staging, staged_root
 
@@ -3022,7 +3077,7 @@ def atomic_write(
     show_progress: bool = True,
 ) -> None:
     display = display_name or path.name
-    _validate_windows_output_path(path, label="Output asset path")
+    path = _validate_windows_output_path(path, label="Output asset path")
     _ensure_directory_with_disk_wait(path.parent, display)
 
     # Keep enough free space for the complete same-volume temporary file plus a
@@ -3074,26 +3129,24 @@ def atomic_write(
                     show_after=0.15,
                 )
             try:
-                with os.fdopen(fd, "wb") as handle:
-                    view = memoryview(data)
-                    for offset in range(0, len(view), 1024 * 1024):
-                        _check_cancelled()
-                        chunk = view[offset:offset + 1024 * 1024]
-                        written = handle.write(chunk)
-                        if written != len(chunk):
-                            raise OSError(
-                                f"short write: expected {len(chunk)} bytes, wrote {written}"
-                            )
-                        if progress is not None:
-                            progress.update(written)
+                handle = os.fdopen(fd, "wb")
             except BaseException:
-                # os.fdopen owns the descriptor once entered; if construction or
-                # the write failed before that point, close the raw descriptor too.
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                os.close(fd)
                 raise
+            # fdopen now owns fd. Never close its old descriptor number again:
+            # another download thread could already have reused that number.
+            with handle:
+                view = memoryview(data)
+                for offset in range(0, len(view), 1024 * 1024):
+                    _check_cancelled()
+                    chunk = view[offset:offset + 1024 * 1024]
+                    written = handle.write(chunk)
+                    if written != len(chunk):
+                        raise OSError(
+                            f"short write: expected {len(chunk)} bytes, wrote {written}"
+                        )
+                    if progress is not None:
+                        progress.update(written)
 
             if progress is not None:
                 progress.update(0, force=True)
@@ -3805,15 +3858,69 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
     entry = matches[0]
     return entry, decompress_cache_entry(entry, oodle)
 
+def _write_research_export(
+    path: Path, size: int, chunks: Iterable[bytes | memoryview], *,
+    reserve: int = DISK_SAFETY_HEADROOM_BYTES,
+) -> str:
+    """Write a new file, hashing during the write; never overwrite another file."""
+    path = _validate_windows_output_path(path, label="Research output path")
+    if path.exists():
+        raise FileExistsError(f"Research output already exists: {path}")
+    _require_free_space(path.parent, size, path.name, reserve=reserve)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    progress = (DownloadProgress(path.name, size, label="Extracting", show_after=0.15)
+                if size >= VERIFY_PROGRESS_MIN_BYTES else None)
+    digest = hashlib.sha256()
+    written = 0
+    created = False
+    try:
+        with path.open("xb") as output:
+            created = True
+            for chunk in chunks:
+                if len(chunk) > size - written:
+                    raise RepairError(f"Source size changed while exporting {path.name}.")
+                if output.write(chunk) != len(chunk):
+                    raise OSError(f"Short write while exporting {path.name}.")
+                digest.update(chunk)
+                written += len(chunk)
+                if progress is not None:
+                    progress.update(len(chunk))
+            if written != size:
+                raise RepairError(f"Source size changed while exporting {path.name}.")
+        return digest.hexdigest()
+    except BaseException:
+        if created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if progress is not None:
+            progress.finish()
+
+def _export_buffer(path: Path, data: bytes, *, reserve: int = DISK_SAFETY_HEADROOM_BYTES) -> str:
+    view = memoryview(data)
+    return _write_research_export(
+        path, len(data), (view[start:start + 1024 * 1024] for start in range(0, len(data), 1024 * 1024)),
+        reserve=reserve,
+    )
+
+def _export_loose_file(source: Path, destination: Path) -> tuple[int, str]:
+    with source.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        digest = _write_research_export(destination, size, iter(lambda: file.read(1024 * 1024), b""))
+    return size, digest
+
 def dump_packages_from_cache(root: Path, output: Path) -> int:
+    root, output = _io_path(root), _io_path(output)
+    if output.exists():
+        raise FileExistsError(f"Research output already exists: {output}")
     entry, data = extract_packages_from_cache(root, Oodle())
-    # Keep the original decompressed entry (including its 16-byte hash).
-    # Do not overwrite an existing dump or modify the source installation.
-    with output.open("xb") as file:
-        file.write(data)
+    digest = _export_buffer(output, data)
     print(f"[Packages] Source: {entry.cache_path}; {entry.logical_path}")
     print(f"[Packages] Extracted: {output}; {len(data):,} bytes")
-    print(f"[Packages] SHA-256: {hashlib.sha256(data).hexdigest()}")
+    print(f"[Packages] SHA-256: {digest}")
     for line in _packages_diagnostics(data):
         print(f"[Packages] {line}")
     return 0
@@ -3866,9 +3973,11 @@ def _wrap_research_manifest(header: bytes) -> bytes:
 
 def dump_research_metadata(root: Path, output: Path) -> int:
     """Collect installed metadata and bounded cache format samples, without CDN requests."""
+    root, output = _io_path(root), _io_path(output)
     cache_dir = find_cache_windows_dir(root)
     if cache_dir is None:
         raise RepairError(f"No Cache.Windows directory found in {root}.")
+    _validate_windows_output_path(output, label="Research output directory")
     output.mkdir()
     report: list[str] = []
     found: set[str] = set()
@@ -3886,10 +3995,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
 
     def save(relative: Path, source: str, data: bytes) -> str:
         destination = output / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("xb") as file:
-            file.write(data)
-        digest = hashlib.sha256(data).hexdigest()
+        digest = _export_buffer(destination, data)
         report.append(f"{relative.as_posix()}; {len(data):,} bytes; "
                       f"SHA-256 {digest}; source: {source}")
         return digest
@@ -3977,9 +4083,17 @@ def dump_research_metadata(root: Path, output: Path) -> int:
             if not path.is_file():
                 continue
             try:
-                save_metadata(Path(label) / path.name, path.name, path.read_bytes(),
-                              packages_header=True)
-            except OSError as exc:
+                relative = Path(label) / path.name
+                if path.name.casefold() == "packages.bin" or _is_research_manifest(path.name):
+                    save_metadata(relative, path.name, path.read_bytes(), packages_header=True)
+                else:
+                    # Only Packages/manifest diagnostics need full payloads.
+                    size, digest = _export_loose_file(path, output / relative)
+                    report.append(f"{relative.as_posix()}; {size:,} bytes; "
+                                  f"SHA-256 {digest}; source: {path.name}")
+                    exported += 1
+                    found.add(path.name.casefold())
+            except (OSError, RepairError) as exc:
                 failure(path.name, exc)
 
     try:
@@ -4039,13 +4153,13 @@ def dump_research_metadata(root: Path, output: Path) -> int:
             if toc_data is not None and not matched:
                 try:
                     save(Path("tocs") / (toc.name + ".prefix"), toc.name, toc_data[:4096])
-                except OSError as save_error:
+                except (OSError, RepairError) as save_error:
                     failure(toc.name, save_error)
         report.append(f"TOC {toc.name}; {count:,} live entries scanned")
         if matched and toc_data is not None:
             try:
                 save(Path("tocs") / toc.name, toc.name, toc_data)
-            except OSError as exc:
+            except (OSError, RepairError) as exc:
                 failure(toc.name, exc)
 
         for kind, entry in sorted(selected.items(), key=lambda item: item[1].offset):
@@ -4076,7 +4190,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                         report.append(f"  H sample hash {data[:16].hex()}; type unavailable")
                     else:
                         report.append(f"  H sample hash {digest.hex()}; type 0x{type_id:X}")
-            except OSError as exc:
+            except (OSError, RepairError) as exc:
                 failure(source, exc)
 
     # Compare each verified H.Cache independently. Do not select by timestamp
@@ -4132,7 +4246,9 @@ def dump_research_metadata(root: Path, output: Path) -> int:
     if sample_notes:
         summary += f"; {sample_notes} sample decode observations"
     report.append(summary)
-    (output / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    # The reserved space exists partly to keep diagnostics writable on a
+    # nearly full volume. Do not require another full reserve for the report.
+    _export_buffer(output / "report.txt", ("\n".join(report) + "\n").encode("utf-8"), reserve=0)
     print(f"[Metadata] {summary}.")
     print(f"[Metadata] Report: {output / 'report.txt'}")
     return 1 if errors or not exported else 0
@@ -5230,7 +5346,7 @@ def prepare_openwf_404s(
     log_path = requested_log.expanduser()
     if not log_path.is_file():
         raise RepairError(f"OpenWF trace log is not a file: {log_path}")
-    log_path = log_path.resolve()
+    log_path = _io_path(_io_path(log_path).resolve())
     objects, ignored, session_found = extract_openwf_missing_objects(log_path)
     return log_path, objects, ignored, session_found
 
@@ -5335,7 +5451,7 @@ def _create_stripped_output_root(requested: Path | None = None) -> Path:
         if not candidate.is_absolute():
             candidate = Path.cwd() / candidate
         candidate = _validate_windows_output_path(
-            candidate.resolve(),
+            _io_path(_io_path(candidate).resolve()),
             label="Stripped-assets output path",
         )
         while True:
@@ -5359,7 +5475,7 @@ def _create_stripped_output_root(requested: Path | None = None) -> Path:
                 _wait_for_disk_space(candidate.parent, 0, str(candidate))
 
     base = time.strftime("%Y-%m-%d_%H-%M-%S")
-    cwd = Path.cwd()
+    cwd = _io_path(Path.cwd())
     for suffix in range(0, 1000):
         middle = "" if suffix == 0 else f"_{suffix + 1}"
         candidate = _validate_windows_output_path(
@@ -5369,7 +5485,7 @@ def _create_stripped_output_root(requested: Path | None = None) -> Path:
         while True:
             try:
                 candidate.mkdir(parents=False, exist_ok=False)
-                resolved = candidate.resolve()
+                resolved = _io_path(candidate.resolve())
                 try:
                     usage = shutil.disk_usage(resolved)
                     _warn_low_disk_space(resolved, int(usage.free))
@@ -5416,19 +5532,21 @@ def run(
         raise RepairError(
             f"Download workers must be between 1 and {MAX_DOWNLOAD_WORKERS}."
         )
+    target_root = _io_path(target_root)
     if not target_root.exists():
         raise RepairError(f"Target path does not exist: {target_root}")
     if not target_root.is_dir():
         raise RepairError(f"Target path is not a directory: {target_root}")
 
-    target_root = target_root.resolve()
+    target_root = _io_path(target_root.resolve())
     full_completion = base_root is not None
     base_cache_dir: Path | None = None
     if full_completion:
         assert base_root is not None
+        base_root = _io_path(base_root)
         if not base_root.exists() or not base_root.is_dir():
             raise RepairError(f"Base path is not a directory: {base_root}")
-        base_root = base_root.resolve()
+        base_root = _io_path(base_root.resolve())
         base_cache_dir = find_cache_windows_dir(base_root)
         if base_cache_dir is None:
             raise RepairError(
@@ -5702,6 +5820,7 @@ def run(
         f"{_plural(planned_download_files, 'file')} | "
         f"{_format_bytes(planned_download_bytes)}{plan_suffix}"
     )
+    _report_download_space(repair_content_root, planned_download_bytes)
     if openwf_objects:
         print(
             "[Info] Direct OpenWF 404 fallback objects are outside the manifest-size total; "
@@ -6093,9 +6212,10 @@ def main() -> int:
                 or args.parallel_oodle or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
-            if args.extract_metadata is not None:
-                return dump_research_metadata(Path(args.root), args.extract_metadata)
-            return dump_packages_from_cache(Path(args.root), args.extract_packages)
+            with windows_quick_edit_disabled():
+                if args.extract_metadata is not None:
+                    return dump_research_metadata(Path(args.root), args.extract_metadata)
+                return dump_packages_from_cache(Path(args.root), args.extract_packages)
 
         if args.patch_types_only and args.base is not None:
             parser.error("base path cannot be combined with --patch-types-only")

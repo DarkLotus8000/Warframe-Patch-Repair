@@ -1967,6 +1967,74 @@ class ShccOodleTests(unittest.TestCase):
             repair.read_cache_entry_raw(entry)
 
 class FilesystemDiagnosticTests(unittest.TestCase):
+    def test_windows_extended_drive_and_unc_paths(self):
+        cases = (
+            (r"C:\Games\Warframe", r"\\?\C:\Games\Warframe"),
+            (r"C:\Games\..\Warframe", r"\\?\C:\Warframe"),
+            (r"\\server\share\Warframe", r"\\?\UNC\server\share\Warframe"),
+            (r"\\?\C:\Warframe", r"\\?\C:\Warframe"),
+            (r"\\?\UNC\server\share\Warframe", r"\\?\UNC\server\share\Warframe"),
+        )
+        for original, expected in cases:
+            self.assertEqual(repair._extended_windows_path(original), expected)
+        with self.assertRaises(repair.RepairError):
+            repair._extended_windows_path(r"C:relative")
+
+    @unittest.skipUnless(repair.os.name == "nt", "Windows extended paths")
+    def test_long_output_path_can_be_written(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = repair._io_path(Path(temp))
+            path = root.joinpath(*(["a" * 60] * 5), "object.bin")
+            repair.atomic_write(path, b"long")
+            self.assertGreater(len(str(path)), 260)
+            self.assertEqual(path.read_bytes(), b"long")
+
+    def test_research_export_checks_space_and_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            destination = root / "export.bin"
+            with patch.object(repair.shutil, "disk_usage",
+                              return_value=repair.shutil._ntuple_diskusage(1024, 1024, 0)):
+                with self.assertRaisesRegex(repair.RepairError, "Insufficient disk space"):
+                    repair._export_buffer(destination, b"fixture")
+                self.assertFalse(destination.exists())
+            destination.write_bytes(b"old")
+            with self.assertRaises(FileExistsError):
+                repair._export_buffer(destination, b"new")
+            self.assertEqual(destination.read_bytes(), b"old")
+
+    def test_research_export_removes_partial_output_on_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "export.bin"
+
+            def chunks():
+                yield b"partial"
+                raise OSError("synthetic read failure")
+
+            with self.assertRaisesRegex(OSError, "synthetic read failure"):
+                repair._write_research_export(output, 100, chunks())
+            self.assertFalse(output.exists())
+
+    def test_streamed_loose_export_has_exact_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "source.bin"
+            target = Path(temp) / "target.bin"
+            data = b"abc" * (1024 * 1024)
+            source.write_bytes(data)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("not streaming")):
+                size, digest = repair._export_loose_file(source, target)
+            self.assertEqual((size, digest), (len(data), repair.hashlib.sha256(data).hexdigest()))
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_planned_disk_shortage_warns_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            repair.shutil, "disk_usage",
+            return_value=repair.shutil._ntuple_diskusage(1024, 512, 512)
+        ), redirect_stdout(io.StringIO()) as console:
+            repair._report_download_space(Path(temp), 1024)
+        self.assertIn("Planned downloads may exceed available space", console.getvalue())
+
+
     def test_local_path_rejects_windows_escape_and_normalized_segments(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

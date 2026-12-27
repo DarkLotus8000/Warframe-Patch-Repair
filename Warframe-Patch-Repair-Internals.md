@@ -2629,3 +2629,13 @@ Verified stripped-export objects may be written from the same buffer used during
 download planning, with their final copy result retained for accounting. Planning
 without a result consumer remains read-only. This avoids rereading or retaining
 all source payloads for a second verification pass.
+
+### Output paths and space accounting
+
+Normalize Windows run roots to extended-length paths before recursive traversal.
+The aggregate CDN size is a warning estimate, not a reservation. Individual atomic
+writes retain the disk-space reserve and retry on genuine disk-full errors. Research
+exports fail per file when space is insufficient, keep completed exports, and leave
+reserve space for the report. Exclusive creation prevents overwriting earlier dumps.
+The temporary stripped-manifest directory has a separate space check. Loose metadata
+that does not require full parsing is streamed and hashed during its single copy.
