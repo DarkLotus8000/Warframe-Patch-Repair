@@ -875,8 +875,40 @@ class ManifestHeaderTests(unittest.TestCase):
                 "shcc_header_and_hash",
                 return_value=(empty_manifest(15), digest),
             ), redirect_stdout(io.StringIO()):
-                with self.assertRaises(repair.UnsupportedManifestVersionError):
-                    repair.collect_manifest_assets(manifests, DummyOodle())
+                with patch.object(repair, "repair_object") as recover:
+                    with self.assertRaises(repair.UnsupportedManifestVersionError):
+                        repair.collect_manifest_assets(manifests, DummyOodle(), recover_invalid=True)
+                    recover.assert_not_called()
+
+    def test_corrupt_manifest_recovered_only_with_verified_target(self) -> None:
+        digest = bytes(range(16))
+        name = f"B.Cache.Windows.bin!E_{repair.b64m_encode(digest)}"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "0"
+            directory.mkdir()
+            path = directory / name
+            path.write_bytes(b"bad")
+            manifests = repair.manifest_files(root)
+            header = digest + struct.pack("<IIII", 14, 0, 0, 0)
+            chunk = struct.pack("<BII", 0, len(header), len(header)) + header
+            body = repair.SHCC_PREAMBLE + chunk + b"\x52"
+            valid = body + struct.pack("<I", repair.crc32c(body))
+
+            def fake_repair(**kwargs):
+                self.assertEqual(kwargs["content_root"], root)
+                self.assertEqual(kwargs["name"], "0/" + name)
+                self.assertEqual(kwargs["expected_hash"], repair.b64m_encode(digest))
+                path.write_bytes(valid)
+                return "repaired", "CDN", 200
+
+            with patch.object(repair, "repair_object", side_effect=fake_repair) as recover, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.collect_manifest_assets(manifests, object()), ([], 1))
+                recover.assert_not_called()
+                self.assertEqual(repair.collect_manifest_assets(
+                    manifests, object(), recover_invalid=True), ([], 0))
+                recover.assert_called_once()
 
     def test_u44_v14_sanitized_real_manifest_fixture(self) -> None:
         header = base64.b64decode(U44_V14_DE_MANIFEST_SANITIZED_B64)

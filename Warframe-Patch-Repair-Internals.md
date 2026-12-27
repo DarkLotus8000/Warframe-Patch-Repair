@@ -386,8 +386,9 @@ workers, matching the official PC updater's observed aggressive fetch pool. `-w 
 accepted for controlled experiments. Each worker may hold one complete CDN response in memory
 until verification and atomic saving finish, so increasing the worker count also increases peak
 memory pressure; 2 remains the compatibility-oriented default. The executor queues at
-most twice the configured worker count, including completed but not yet printed rows,
-to bound scheduler memory while preserving deterministic output order.
+most twice the configured worker count in pending futures. Completed results are
+retained for deterministic output and final accounting; a slow early download
+does not prevent later workers from being scheduled.
 
 `OverallDownloadProgress` is shared by the workers and keeps separate provisional byte counts per
 thread. One global row reports committed + active bytes, smoothed aggregate wire speed, ETA and
@@ -844,6 +845,11 @@ and type extraction separate, and for preferring an explicit unavailable type hi
 permissive parser that could misclassify unrelated payload formats.
 
 ---
+
+A captured B.Cache with the correct filename but an unreadable SHCC container or
+mismatched embedded hash is recovered from the exact CDN object only after H.Cache
+has verified target manifest coverage. Unknown manifest versions or decoded layout
+errors are compatibility findings, not download corruption, and are not retried.
 
 # 9. Changed / unchanged / new / unknown classification
 

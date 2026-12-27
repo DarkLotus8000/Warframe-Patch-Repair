@@ -4497,9 +4497,20 @@ def _packages_parent_chain(
 
     return chain
 
+def _read_manifest_header(path: Path, expected_hash: str, oodle: Oodle) -> bytes:
+    header, digest = shcc_header_and_hash(path.read_bytes(), oodle, progress_name=path.name)
+    actual_hash = b64m_encode(digest)
+    if actual_hash != expected_hash:
+        raise RepairError(
+            f"Manifest SHCC hash does not match its filename: expected {expected_hash}, got {actual_hash}"
+        )
+    return header
+
 def collect_manifest_assets(
     manifests: list[tuple[Path, re.Match[str]]],
     oodle: Oodle,
+    *,
+    recover_invalid: bool = False,
 ) -> tuple[list[ManifestAsset], int]:
     assets: list[ManifestAsset] = []
     failures = 0
@@ -4518,25 +4529,34 @@ def collect_manifest_assets(
         print(f"[Manifest] {manifest_path.name}")
 
         try:
-            data = manifest_path.read_bytes()
-            header, digest = shcc_header_and_hash(
-                data,
-                oodle,
-                progress_name=manifest_path.name,
-            )
+            header = _read_manifest_header(manifest_path, expected_manifest_hash, oodle)
         except (OSError, RepairError) as exc:
-            print_error(f"Could not read/parse manifest: {exc}")
-            failures += 1
-            continue
-
-        actual_manifest_hash = b64m_encode(digest)
-        if actual_manifest_hash != expected_manifest_hash:
-            print_error(
-                "Manifest SHCC hash does not match its filename: "
-                f"expected {expected_manifest_hash}, got {actual_manifest_hash}"
+            if not recover_invalid:
+                print_error(f"Could not read/parse manifest: {exc}")
+                failures += 1
+                continue
+            # H.Cache proved the target family/hash. Recover the exact object,
+            # not a newer manifest or a guessed filename. Layout/version
+            # failures below are intentionally not retried as corruption.
+            print_warning(f"Invalid captured manifest; recovering exact object: {exc}",
+                          prefix="[Manifest]")
+            status, detail, _ = repair_object(
+                content_root=manifest_path.parent.parent,
+                name=f"0/{manifest_path.name}",
+                expected_hash=expected_manifest_hash,
+                oodle=oodle,
+                label="Manifest",
             )
-            failures += 1
-            continue
+            if status not in {"present", "downloaded", "repaired"}:
+                print_error(f"Could not recover manifest: {detail or status}")
+                failures += 1
+                continue
+            try:
+                header = _read_manifest_header(manifest_path, expected_manifest_hash, oodle)
+            except (OSError, RepairError) as recovered_error:
+                print_error(f"Recovered manifest remains unreadable: {recovered_error}")
+                failures += 1
+                continue
 
         section_counts: Counter[str] = Counter()
         parsed_assets: list[ManifestAsset] = []
@@ -5075,9 +5095,10 @@ def repair_planned_manifest_downloads(
                         completed.pop(next_to_report),
                     )
                     next_to_report += 1
-                # Bound the ordered-results buffer too; a slow early download
-                # cannot accumulate arbitrarily many completed rows.
-                while len(futures) + len(completed) < workers * 2:
+                # Keep the workers fed even if an earlier download is slow.
+                # The results dictionary already retains all final results;
+                # do not limit concurrency based on ordered console reporting.
+                while len(futures) < workers * 2:
                     item = next(remaining, None)
                     if item is None:
                         break
@@ -5352,7 +5373,9 @@ def run(
         manifests = manifest_coverage.manifests
         print(f"Manifests: {len(manifests)}")
         print()
-        manifest_assets_raw, manifest_failures = collect_manifest_assets(manifests, oodle)
+        manifest_assets_raw, manifest_failures = collect_manifest_assets(
+            manifests, oodle, recover_invalid=manifest_coverage.verified
+        )
     finally:
         if manifest_staging is not None:
             manifest_staging.cleanup()
