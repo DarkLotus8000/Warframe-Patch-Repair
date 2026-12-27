@@ -3618,6 +3618,54 @@ class PackagesParentIndex:
     layout: str
     directory_blocks: int = 0
 
+def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, bytes]:
+    """Read the exact root Packages.bin H-cache entry without altering the installation."""
+    cache_dir = find_cache_windows_dir(root)
+    if cache_dir is None:
+        raise RepairError(f"No Cache.Windows directory found in {root}.")
+    tocs = _base_h_toc_files(cache_dir)
+    if not tocs:
+        raise RepairError(f"No H TOCs found in {cache_dir}.")
+    matches = [
+        entry
+        for toc in tocs
+        for entry in iter_toc_entries(toc)
+        if entry.logical_path.casefold() == "/packages.bin"
+    ]
+    if not matches:
+        raise RepairError(f"No root Packages.bin entry found in {cache_dir} H TOCs.")
+    if len(matches) != 1:
+        raise PackagesAmbiguityError(
+            "Multiple live root Packages.bin entries found: "
+            + "; ".join(entry.cache_path.name for entry in matches)
+        )
+    entry = matches[0]
+    return entry, decompress_cache_entry(entry, oodle)
+
+def dump_packages_from_cache(root: Path, output: Path) -> int:
+    entry, data = extract_packages_from_cache(root, Oodle())
+    # Keep the original decompressed entry (including its 16-byte hash).
+    # Do not overwrite an existing dump or modify the source installation.
+    with output.open("xb") as file:
+        file.write(data)
+    print(f"[Packages] Source: {entry.cache_path}; {entry.logical_path}")
+    print(f"[Packages] Extracted: {output}; {len(data):,} bytes")
+    print(f"[Packages] SHA-256: {hashlib.sha256(data).hexdigest()}")
+    if len(data) < 28:
+        print_warning("Extracted Packages.bin is too short for the known fixed header.")
+        return 0
+    header_size, version, flags = struct.unpack_from("<III", data, 16)
+    print(f"[Packages] Header size: {header_size}; version: {version}; flags: {flags}")
+    try:
+        _, entity_count, table_offset = _locate_packages_seeded(data)
+    except RepairError as exc:
+        print_warning(f"Seeded directory-table diagnostic failed: {exc}")
+    else:
+        print(f"[Packages] Seeded candidate: {entity_count:,} entities; table offset: 0x{table_offset:X}")
+        if version != 46:
+            print_warning(f"Version {version} remains unsupported in normal repair pending real-data validation.")
+    return 0
+
 def _packages_u32(data: bytes, offset: int, what: str) -> int:
     if offset < 0 or offset + 4 > len(data):
         raise RepairError(f"Truncated Packages.bin while reading {what}.")
@@ -3743,6 +3791,81 @@ def _parse_packages_v46_entity_table(
 
     return parents, directory_blocks, offset
 
+
+def _locate_packages_seeded(data: bytes) -> tuple[int, int, int]:
+    """Locate a v46-style directory table using LotusLib's calculated padding.
+
+    Also usable for diagnostics on newer versions; this does not establish
+    support for those versions in the production repair path.
+    """
+    if _packages_u32(data, 16, "header size") != 20:
+        raise RepairError("Unsupported Packages.bin header size; expected 20.")
+    version = _packages_u32(data, 20, "version")
+    if version < 46 or _packages_u32(data, 24, "flags") != 1:
+        raise RepairError("Expected a v46-style Packages.bin header.")
+
+    state = _packages_u32(data, 28, "padding seed")
+    offset = 32
+
+    def skip(size: int, what: str) -> None:
+        nonlocal offset
+        if size < 0 or size > len(data) - offset:
+            raise RepairError(f"Truncated Packages.bin while skipping {what}.")
+        offset += size
+
+    def read_u32(what: str) -> int:
+        value = _packages_u32(data, offset, what)
+        skip(4, what)
+        return value
+
+    def padding(mask: int) -> None:
+        nonlocal state
+        # LotusLib commit 3bf5ee1: Knuth MMIX LCG with unsigned 64-bit wrap.
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) & 0xFFFFFFFFFFFFFFFF
+        skip((state >> 32) & mask, "seeded padding")
+
+    padding(0xFF)
+    reference_count = read_u32("reference count")
+    if reference_count > 1000:
+        raise RepairError(f"Unreasonable Packages.bin reference count: {reference_count}.")
+    for _ in range(reference_count):
+        name_length = read_u32("reference name length")
+        if name_length > 2000:
+            raise RepairError(f"Unreasonable Packages.bin reference name length: {name_length}.")
+        skip(name_length + 2, "reference name and metadata")
+    read_u32("package count")
+
+    padding(0x3FF)
+    flags_length = read_u32("compression flags length")
+    skip(flags_length, "compression flags")
+
+    padding(0x3FF)
+    sizes_length = read_u32("compression sizes length")
+    if sizes_length < 4:
+        raise RepairError("Packages.bin compression sizes buffer lacks a dictionary length.")
+    dictionary_length = _packages_u32(data, offset, "dictionary length")
+    skip(sizes_length, "compression sizes")
+
+    padding(0x3FF)
+    compressed_length = read_u32("compressed data length")
+    if not 4 <= dictionary_length <= compressed_length:
+        raise RepairError("Packages.bin dictionary exceeds the compressed data buffer.")
+    if data[offset:offset + 4] != b"\x37\xA4\x30\xEC":
+        raise RepairError("Packages.bin Zstandard dictionary magic is missing.")
+    skip(compressed_length, "compressed data")
+
+    entity_count = read_u32("entity count")
+    if not 1 <= entity_count <= 10_000_000:
+        raise RepairError(f"Unreasonable Packages.bin entity count: {entity_count}.")
+    padding(0xF)
+
+    _, _, end_offset = _parse_packages_v46_entity_table(
+        data, offset, entity_count, collect_parents=False
+    )
+    if len(data) - end_offset > 4096:
+        raise RepairError("Seeded Packages.bin table left too many unexplained trailing bytes.")
+    return version, entity_count, offset
+
 def _locate_packages_v46(data: bytes) -> tuple[int, int, int]:
     """Return (version, entity_count, entity_table_offset) for Packages.bin v46.
 
@@ -3773,6 +3896,14 @@ def _locate_packages_v46(data: bytes) -> tuple[int, int, int]:
         )
     if _packages_u32(data, 24, "flags") != 1:
         raise RepairError("Unsupported Packages.bin flags value.")
+
+    # Prefer calculated offsets when they pass the complete table validation.
+    # Retain the real-U44-validated structural locator until real samples
+    # establish that the seeded layout also covers the supported builds.
+    try:
+        return _locate_packages_seeded(data)
+    except RepairError:
+        pass
 
     magic = b"\x37\xA4\x30\xEC"
     search_from = 2048
@@ -5346,6 +5477,12 @@ def main() -> int:
             "current-session 404 fallback; logs are not read unless this option is supplied"
         ),
     )
+    parser.add_argument(
+        "--extract-packages",
+        type=Path,
+        metavar="OUTPUT",
+        help="extract the root Packages.bin from installed Cache.Windows for format research",
+    )
     section_group = parser.add_mutually_exclusive_group()
     section_group.add_argument(
         "-n",
@@ -5394,6 +5531,16 @@ def main() -> int:
 
     try:
         args = parser.parse_args()
+
+        if args.extract_packages is not None:
+            if (
+                args.base is not None or args.patch_types_only or args.openwf_log is not None
+                or args.no_stripped or args.only_stripped or args.stripped_output is not None
+                or args.base_fingerprint is not None
+                or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
+            ):
+                parser.error("--extract-packages cannot be combined with repair arguments")
+            return dump_packages_from_cache(Path(args.root), args.extract_packages)
 
         if args.patch_types_only and args.base is not None:
             parser.error("base path cannot be combined with --patch-types-only")

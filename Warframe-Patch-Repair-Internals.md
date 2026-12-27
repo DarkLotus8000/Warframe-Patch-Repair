@@ -1122,7 +1122,18 @@ make a future build run.
 Real Packages.bin files are large and contain metadata/compressed regions before the entity
 table. Hard-coding a byte offset from one build would be fragile.
 
-The v46 locator instead anchors itself using structural invariants.
+The v46 locator now first attempts the seeded padding calculation introduced by
+[LotusLib commit 3bf5ee1](https://github.com/Puxtril/LotusLib/commit/3bf5ee1ffd02ac64b0c714a057fefe1422ed4089).
+It reads the u32 seed following flags, advances the unsigned 64-bit MMIX LCG
+(state * 0x5851F42D4C957F2D + 0x14057B7EF767814F), and uses the high 32 bits
+masked with 0xFF, 0x3FF, 0x3FF, 0x3FF and 0xF before the reference count,
+compression buffers and entity table respectively. It bounds every skipped
+region, validates the dictionary and parses the complete advertised directory
+table before accepting a candidate. The existing U44-validated structural
+locator remains the fallback if this calculation fails; real fixtures must
+confirm the new locator before that fallback is removed.
+
+The structural fallback anchors itself using structural invariants.
 
 ## 15.3 Zstandard dictionary anchor
 
@@ -2016,7 +2027,13 @@ If any of these fail, fix/document the manifest parser before trusting candidate
 
 ## 33.3 Check Packages.bin version first
 
-Read the real version field.
+Read the real version field. If only an updated installation is available,
+use `py warframe_patch_repair.py <updated-installation> --extract-packages <output.bin>`
+to extract the complete H-cache entry without downloading anything or modifying
+the installation. The command reports its SHA-256 and version and attempts the
+seeded v46-style directory-table diagnostic even for newer versions. The normal
+repair version gate is unchanged; diagnostic success on a new version is not
+proof that the full repair pipeline is compatible.
 
 If it is still `46`, validate that the existing locator/entity parser successfully parses the
 whole table and produces sensible parent relationships.

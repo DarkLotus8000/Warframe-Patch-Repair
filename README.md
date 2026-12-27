@@ -34,6 +34,27 @@ The base must be the original, unupdated Steam base used for the update capture,
 
 Before parsing the target B.Cache set, the repairer also tries to establish complete manifest coverage from `H.Cache.bin`. A captured matching H.Cache is preferred; otherwise the official DE sentinel H.Cache is fetched for the observed manifest type. Both captured/local and official H.Cache inputs are capped at 16 MiB before decoding. An official H.Cache is trusted only when every already-captured B.Cache hash agrees with it. If it matches, any missing B.Cache families are downloaded by their exact H.Cache target hashes before normal repair continues. A valid captured H.Cache can also bootstrap a capture that contains no B.Cache manifests at all. If manifest coverage cannot be verified, the script may continue best-effort but the final status is incomplete/non-zero rather than `Repair completed successfully.`
 
+## Extract Packages.bin for format research
+
+Use an already updated installation (or its `Cache.Windows` directory), not the
+original Steam base, when investigating U45 target type evidence:
+
+```text
+py warframe_patch_repair.py "D:\Warframe\Live" --extract-packages "D:\Research\U45-Packages.bin"
+```
+
+The output must not already exist. The command finds the exact live root
+`/Packages.bin` in H TOCs, decompresses it using the existing cache reader,
+and preserves the complete entry including the embedded 16-byte hash. It reports
+the SHA-256, header version and whether the seeded directory-table diagnostic
+can locate and validate the entity table. A failed diagnostic does not discard
+the extracted data; the command does not download assets or change the installation.
+
+The padding calculation follows [LotusLib's deterministic locator](https://github.com/Puxtril/LotusLib/commit/3bf5ee1ffd02ac64b0c714a057fefe1422ed4089).
+Normal repair still accepts only v46. The older structurally validated v46 locator
+remains a fallback until the seeded approach has been checked against real fixtures.
+A successful diagnostic on a newer version is not a declaration of repair support.
+
 ## Arguments
 
 | Argument | Description |
@@ -42,6 +63,7 @@ Before parsing the target B.Cache set, the repairer also tries to establish comp
 | `base` | Original unupdated Steam-base root or `Cache.Windows` directory. Required for normal repair. |
 | `-h`, `--help` | Show command-line help and exit. |
 | `-t`, `--patch-types-only` | Diagnostic FontCache-only repair without base comparison. |
+| `--extract-packages <output>` | Extract and diagnose Packages.bin from the installed game root or Cache.Windows; no base or repair arguments. |
 | `-l`, `--openwf-log <path>` | Exact current-session OpenWF trace used only as a final type fallback. |
 | `-n`, `--no-stripped` | Repair service + packed sections while excluding stripped entries. |
 | `-s`, `--only-stripped` | Export only changed/new stripped-section assets to a separate OpenWF/Content tree. H.Cache/B.Cache completion is staged temporarily so the source patch is not modified. |
