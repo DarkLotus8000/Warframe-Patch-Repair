@@ -1398,17 +1398,21 @@ class PatchTypeEvidence:
 def _namespace_group(namespace: str) -> str:
     return "0" if namespace.startswith("0") else namespace
 
+def _record_type_consensus(hints: dict[tuple[str, str], int | None],
+                           key: tuple[str, str], type_id: int) -> None:
+    if hints.setdefault(key, type_id) != type_id:
+        hints[key] = None
+
 def _group_namespace_type_hints(
     hints: dict[tuple[str, str], int],
+    target_groups: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str], int]:
-    grouped: dict[tuple[str, str], Counter[int]] = defaultdict(Counter)
+    grouped: dict[tuple[str, str], int | None] = {}
     for (namespace, logical_path), type_id in hints.items():
-        grouped[(_namespace_group(namespace), logical_path)][type_id] += 1
-    return {
-        key: next(iter(counter))
-        for key, counter in grouped.items()
-        if len(counter) == 1
-    }
+        key = (_namespace_group(namespace), logical_path)
+        if target_groups is None or key in target_groups:
+            _record_type_consensus(grouped, key, type_id)
+    return {key: type_id for key, type_id in grouped.items() if type_id is not None}
 
 class TypeResolver:
     def __init__(
@@ -1425,6 +1429,37 @@ class TypeResolver:
             if current_tables is not None
             else {}
         )
+        self._exe_patterns: dict[str, dict[str, tuple[int, str] | None]] = {}
+        self._exe_pattern_lengths: dict[str, tuple[int, ...]] = {}
+        for group in ("0", "9", "A"):
+            patterns: dict[str, tuple[int, str] | None] = {}
+            if current_tables is not None:
+                for row in current_tables.extension_rows:
+                    if row.note.startswith("DX11") and group != "9":
+                        continue
+                    if row.note.startswith("DX12") and group != "A":
+                        continue
+                    for pattern in row.patterns:
+                        suffix = pattern.lower()
+                        if suffix not in patterns:
+                            patterns[suffix] = (row.type_id, pattern)
+                        else:
+                            previous = patterns[suffix]
+                            if previous is not None:
+                                if previous[0] != row.type_id:
+                                    patterns[suffix] = None
+                                elif pattern < previous[1]:
+                                    patterns[suffix] = (row.type_id, pattern)
+            self._exe_patterns[group] = patterns
+            self._exe_pattern_lengths[group] = tuple(sorted({len(p) for p in patterns}, reverse=True))
+        patch_lengths: dict[str, set[int]] = defaultdict(set)
+        if patch_evidence is not None:
+            for group, pattern in patch_evidence.pattern_types:
+                patch_lengths[group].add(len(pattern))
+        self._patch_pattern_lengths = {
+            group: tuple(sorted(lengths, reverse=True))
+            for group, lengths in patch_lengths.items()
+        }
 
     @staticmethod
     def _build_unique_native_basename_map(
@@ -1503,28 +1538,23 @@ class TypeResolver:
             return None
         lower = logical_path.lower()
         group = _namespace_group(namespace)
-        matches: list[tuple[int, int, str]] = []
-        for row in tables.extension_rows:
-            if row.note.startswith("DX11") and group != "9":
+        if group not in self._exe_patterns:
+            group = "0"
+        patterns = self._exe_patterns[group]
+        for length in self._exe_pattern_lengths[group]:
+            if length > len(lower):
                 continue
-            if row.note.startswith("DX12") and group != "A":
+            suffix = lower[-length:] if length else ""
+            if suffix not in patterns:
                 continue
-            if group == "0" and (row.note.startswith("DX11") or row.note.startswith("DX12")):
-                continue
-            for pattern in row.patterns:
-                if lower.endswith(pattern.lower()):
-                    matches.append((len(pattern), row.type_id, pattern))
-        if not matches:
-            return None
-
-        best_len = max(length for length, _type_id, _pattern in matches)
-        best = [(type_id, pattern) for length, type_id, pattern in matches if length == best_len]
-        type_ids = {type_id for type_id, _pattern in best}
-        if len(type_ids) != 1:
-            return None
-        type_id = next(iter(type_ids))
-        patterns = sorted({pattern for candidate_type, pattern in best if candidate_type == type_id})
-        return type_id, f"{source_label} filename pattern {patterns[0]}"
+            resolved = patterns[suffix]
+            if resolved is None:
+                # An ambiguous longest match must not fall through to a
+                # shorter, less specific rule.
+                return None
+            type_id, pattern = resolved
+            return type_id, f"{source_label} filename pattern {pattern}"
+        return None
 
     def _resolve_from(
         self,
@@ -1567,18 +1597,12 @@ class TypeResolver:
                     return type_id, f"patch-local Packages.bin parent {parent}"
 
         lower = logical_path.lower()
-        matches = [
-            (len(pattern), type_id, pattern)
-            for (pattern_group, pattern), type_id in evidence.pattern_types.items()
-            if pattern_group == group and lower.endswith(pattern)
-        ]
-        if matches:
-            best_len = max(length for length, _type_id, _pattern in matches)
-            best = [(type_id, pattern) for length, type_id, pattern in matches if length == best_len]
-            type_ids = {type_id for type_id, _pattern in best}
-            if len(type_ids) == 1:
-                type_id = next(iter(type_ids))
-                pattern = sorted(pattern for candidate_type, pattern in best if candidate_type == type_id)[0]
+        for length in self._patch_pattern_lengths.get(group, ()):
+            if length > len(lower):
+                continue
+            pattern = lower[-length:] if length else ""
+            type_id = evidence.pattern_types.get((group, pattern))
+            if type_id is not None:
                 return type_id, f"patch-local filename pattern {pattern}"
 
         return None, None
@@ -1641,65 +1665,50 @@ def build_patch_type_evidence(
     packages: PackagesParentIndex | None,
     current_tables: ExeTypeTables | None,
 ) -> PatchTypeEvidence:
-    exact_counts: dict[tuple[str, str], Counter[int]] = defaultdict(Counter)
-    group_exact_counts: dict[tuple[str, str], Counter[int]] = defaultdict(Counter)
-    parent_counts: dict[tuple[str, str], Counter[int]] = defaultdict(Counter)
-    pattern_counts: dict[tuple[str, str], Counter[int]] = defaultdict(Counter)
-    exact_object_candidates: dict[
-        ManifestAssetKey, dict[int, ObservedObject]
-    ] = defaultdict(dict)
+    exact_counts: dict[tuple[str, str], int | None] = {}
+    group_exact_counts: dict[tuple[str, str], int | None] = {}
+    parent_counts: dict[tuple[str, str], int | None] = {}
+    pattern_counts: dict[tuple[str, str], int | None] = {}
+    exact_object_candidates: dict[ManifestAssetKey, ObservedObject | None] = {}
     patterns = _candidate_learning_patterns(current_tables, observations)
+    pattern_lengths = tuple(sorted({len(pattern) for pattern in patterns}, reverse=True))
 
     progress = ActivityProgress("Building type evidence", len(observations))
     try:
         for index, observation in enumerate(observations, 1):
-            exact_counts[(observation.namespace, observation.logical_path)][observation.type_id] += 1
+            _record_type_consensus(exact_counts, (observation.namespace, observation.logical_path),
+                                   observation.type_id)
             group = _namespace_group(observation.namespace)
-            group_exact_counts[(group, observation.logical_path)][observation.type_id] += 1
-            exact_object_candidates[
-                (observation.namespace, observation.logical_path, observation.expected_hash)
-            ].setdefault(observation.type_id, observation)
+            _record_type_consensus(group_exact_counts, (group, observation.logical_path),
+                                   observation.type_id)
+            key = (observation.namespace, observation.logical_path, observation.expected_hash)
+            previous = exact_object_candidates.setdefault(key, observation)
+            if previous is not None and previous.type_id != observation.type_id:
+                exact_object_candidates[key] = None
 
             if observation.logical_path.startswith(("/Lotus/", "/EE/", "/Temp/")):
                 if packages is not None:
                     for parent in _packages_parent_chain(observation.logical_path, packages.parents):
-                        parent_counts[(group, parent)][observation.type_id] += 1
+                        _record_type_consensus(parent_counts, (group, parent), observation.type_id)
 
                 lower = observation.logical_path.lower()
-                for pattern in patterns:
-                    if lower.endswith(pattern):
-                        pattern_counts[(group, pattern)][observation.type_id] += 1
+                for length in pattern_lengths:
+                    if length > len(lower):
+                        continue
+                    pattern = lower[-length:] if length else ""
+                    if pattern in patterns:
+                        _record_type_consensus(pattern_counts, (group, pattern), observation.type_id)
 
             if index == 1 or index % 64 == 0 or index == len(observations):
                 progress.update(index, detail=observation.logical_path)
     finally:
         progress.finish()
 
-    exact_types = {
-        key: next(iter(counter))
-        for key, counter in exact_counts.items()
-        if len(counter) == 1
-    }
-    group_exact_types = {
-        key: next(iter(counter))
-        for key, counter in group_exact_counts.items()
-        if len(counter) == 1
-    }
-    parent_types = {
-        key: next(iter(counter))
-        for key, counter in parent_counts.items()
-        if len(counter) == 1
-    }
-    pattern_types = {
-        key: next(iter(counter))
-        for key, counter in pattern_counts.items()
-        if len(counter) == 1
-    }
-    exact_objects = {
-        key: next(iter(by_type.values()))
-        for key, by_type in exact_object_candidates.items()
-        if len(by_type) == 1
-    }
+    exact_types = {key: value for key, value in exact_counts.items() if value is not None}
+    group_exact_types = {key: value for key, value in group_exact_counts.items() if value is not None}
+    parent_types = {key: value for key, value in parent_counts.items() if value is not None}
+    pattern_types = {key: value for key, value in pattern_counts.items() if value is not None}
+    exact_objects = {key: value for key, value in exact_object_candidates.items() if value is not None}
 
     return PatchTypeEvidence(
         exact_types=exact_types,
@@ -5444,8 +5453,6 @@ def run(
             unknown_base,
             base_type_hints,
         ) = classify_manifest_against_base(manifest_assets, base_cache)
-        base_group_type_hints = _group_namespace_type_hints(base_type_hints)
-
         changed_new_candidates = len(repair_assets)
         repair_keys = _manifest_object_keys(repair_assets)
         fontcache_assets = [
@@ -5464,6 +5471,12 @@ def run(
             if asset.key not in repair_keys
         ]
         repair_assets.extend(proactive_fontcache)
+        needed_base_keys = {(asset.namespace, asset.logical_path) for asset in repair_assets}
+        needed_groups = {(_namespace_group(namespace), path) for namespace, path in needed_base_keys}
+        base_group_type_hints = _group_namespace_type_hints(base_type_hints, needed_groups)
+        base_type_hints = {key: value for key, value in base_type_hints.items()
+                           if key in needed_base_keys}
+        del needed_base_keys, needed_groups
 
         print(
             "[Base] Comparison result: "

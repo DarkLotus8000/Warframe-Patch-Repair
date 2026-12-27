@@ -683,6 +683,45 @@ class TypeEvidenceTests(unittest.TestCase):
             (None, None),
         )
 
+    def test_consensus_keeps_conflicts_ambiguous_after_repeated_votes(self) -> None:
+        first = self._observation("0_en", 0x44)
+        second = self._observation("0_en", 0x45)
+        # Exact object identity is shared despite the different type.
+        second = repair.ObservedObject(
+            first.namespace, first.logical_path, second.type_id, first.expected_hash, second.path
+        )
+        with redirect_stdout(io.StringIO()):
+            evidence = repair.build_patch_type_evidence([first, second, first], None, None)
+        self.assertNotIn((first.namespace, first.logical_path), evidence.exact_types)
+        self.assertNotIn(("0", first.logical_path), evidence.group_exact_types)
+        self.assertNotIn((first.namespace, first.logical_path, first.expected_hash), evidence.exact_objects)
+
+    def test_indexed_exe_patterns_keep_longest_match_and_dx_isolation(self) -> None:
+        tables = repair.ExeTypeTables(
+            extension_rows=[
+                repair.TypePatternRow(0x10, (".bin",), ""),
+                repair.TypePatternRow(0x20, ("_dx.bin",), "DX11"),
+                repair.TypePatternRow(0x30, ("_dx.bin",), "DX12"),
+                repair.TypePatternRow(0x40, ("_amb.bin",), ""),
+                repair.TypePatternRow(0x41, ("_AMB.BIN",), ""),
+            ],
+            native_types={},
+        )
+        resolver = repair.TypeResolver(tables, None, None)
+        self.assertEqual(resolver.resolve_current("/Lotus/Test_DX.BIN", "9")[0], 0x20)
+        self.assertEqual(resolver.resolve_current("/Lotus/Test_DX.BIN", "A")[0], 0x30)
+        self.assertEqual(resolver.resolve_current("/Lotus/Test_DX.BIN", "0")[0], 0x10)
+        self.assertEqual(resolver.resolve_current("/Lotus/Test_AMB.BIN", "0"), (None, None))
+
+    def test_group_hint_filter_preserves_language_consensus(self) -> None:
+        hints = {
+            ("0_en", "/A"): 0x44, ("0_de", "/A"): 0x45,
+            ("0_en", "/B"): 0x33, ("0_de", "/B"): 0x33,
+            ("0_en", "/C"): 0x22,
+        }
+        self.assertEqual(repair._group_namespace_type_hints(hints, {("0", "/A"), ("0", "/B")}),
+                         {("0", "/B"): 0x33})
+
     def test_base_namespace_group_hint_repairs_missing_language_root_asset(self) -> None:
         hints = {
             ("0_en", "/Languages.bin"): 0x44,

@@ -852,7 +852,9 @@ one open cache stream at a time, and reads all base candidates for a repeated ta
 path only once. This favors HDD locality and avoids retaining a separate per-target-hash
 classification cache. A partial namespace TOC scan cannot establish changed/new
 status for a non-matching target; exact readable hash matches still prove unchanged.
-Type hints are suppressed when the relevant base evidence is incomplete or conflicting.
+Type hints are suppressed when the relevant base evidence is incomplete or conflicting. The group-hint
+consensus is built only for paths of actual repair candidates (including proactive
+FontCache candidates), but still uses all available language evidence for those paths.
 
 For each selected target manifest object, normal repair compares the target hash with matching
 base H entries for the same:
