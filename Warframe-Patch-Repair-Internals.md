@@ -2027,11 +2027,16 @@ If any of these fail, fix/document the manifest parser before trusting candidate
 
 ## 33.3 Check Packages.bin version first
 
-Read the real version field. If only an updated installation is available,
-use `py warframe_patch_repair.py <updated-installation> --extract-packages <output.bin>`
-to extract the complete H-cache entry without downloading anything or modifying
-the installation. The command reports its SHA-256 and version and attempts the
-seeded v46-style directory-table diagnostic even for newer versions. The normal
+Read the real version field. Use
+`py warframe_patch_repair.py <installation> --extract-metadata <new-output-dir>`
+on the original base and updated target separately. This collects available
+loose metadata and root H/B/F cache entries, matching TOCs and a provenance
+report without contacting the CDN. Installed cache components are kept
+separate and must not be confused with original CDN objects. H.Cache.bin,
+B.Cache manifests and index.txt may be absent from an installed base.
+The narrower `--extract-packages <output.bin>` mode extracts the complete
+root Packages H-cache entry. Both modes report its SHA-256 and version
+and attempt the seeded v46-style directory-table diagnostic even for newer versions. The normal
 repair version gate is unchanged; diagnostic success on a new version is not
 proof that the full repair pipeline is compatible.
 

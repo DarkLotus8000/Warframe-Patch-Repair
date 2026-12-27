@@ -3651,20 +3651,144 @@ def dump_packages_from_cache(root: Path, output: Path) -> int:
     print(f"[Packages] Source: {entry.cache_path}; {entry.logical_path}")
     print(f"[Packages] Extracted: {output}; {len(data):,} bytes")
     print(f"[Packages] SHA-256: {hashlib.sha256(data).hexdigest()}")
+    for line in _packages_diagnostics(data):
+        print(f"[Packages] {line}")
+    return 0
+
+def _packages_diagnostics(data: bytes) -> list[str]:
     if len(data) < 28:
-        print_warning("Extracted Packages.bin is too short for the known fixed header.")
-        return 0
+        return ["Too short for the known fixed Packages.bin header."]
     header_size, version, flags = struct.unpack_from("<III", data, 16)
-    print(f"[Packages] Header size: {header_size}; version: {version}; flags: {flags}")
+    lines = [f"Header size: {header_size}; version: {version}; flags: {flags}"]
     try:
         _, entity_count, table_offset = _locate_packages_seeded(data)
     except RepairError as exc:
-        print_warning(f"Seeded directory-table diagnostic failed: {exc}")
+        lines.append(f"Seeded directory-table diagnostic failed: {exc}")
     else:
-        print(f"[Packages] Seeded candidate: {entity_count:,} entities; table offset: 0x{table_offset:X}")
-        if version != 46:
-            print_warning(f"Version {version} remains unsupported in normal repair pending real-data validation.")
-    return 0
+        lines.append(f"Seeded candidate: {entity_count:,} entities; table offset: 0x{table_offset:X}")
+    if version != 46:
+        lines.append(f"Version {version} remains unsupported in normal repair pending real-data validation.")
+    return lines
+
+_METADATA_NAMES = {
+    "warframe.x64.exe", "packages.bin", "dependancies.bin",
+    "dependencies.bin", "languages.bin", "h.cache.bin", "index.txt",
+}
+_METADATA_B_CACHE_RE = re.compile(r"B\.Cache\.[A-Za-z0-9_]+\.bin", re.IGNORECASE)
+_METADATA_TOC_RE = re.compile(r"[HBF]\..+\.toc", re.IGNORECASE)
+
+def _is_research_metadata(name: str) -> bool:
+    return name.casefold() in _METADATA_NAMES or _METADATA_B_CACHE_RE.fullmatch(name) is not None
+
+def dump_research_metadata(root: Path, output: Path) -> int:
+    """Collect available loose and cached metadata without contacting the CDN."""
+    cache_dir = find_cache_windows_dir(root)
+    if cache_dir is None:
+        raise RepairError(f"No Cache.Windows directory found in {root}.")
+    installation = cache_dir.parent
+    output.mkdir()
+    report = [f"Installation: {installation.resolve()}", f"Cache.Windows: {cache_dir.resolve()}"]
+    found: set[str] = set()
+    exported = 0
+    errors = 0
+    oodle = Oodle()
+
+    def record(line: str) -> None:
+        report.append(line)
+        print(f"[Metadata] {line}")
+
+    def failure(source: str, exc: Exception) -> None:
+        nonlocal errors
+        errors += 1
+        record(f"ERROR: {source}; {exc}")
+
+    def save(relative: Path, source: str, data: bytes, *, metadata: bool = True,
+             diagnose_packages: bool = True) -> None:
+        nonlocal exported
+        destination = output / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as file:
+            file.write(data)
+        record(f"{relative.as_posix()}; {len(data):,} bytes; SHA-256 {hashlib.sha256(data).hexdigest()}; source: {source}")
+        if metadata:
+            exported += 1
+            found.add(relative.name.casefold())
+            if diagnose_packages and relative.name.casefold() == "packages.bin":
+                for line in _packages_diagnostics(data):
+                    record(f"  {line}")
+
+    # Keep loose files and cache payloads separate; matching names do not prove
+    # identical content or that an installed payload is the original CDN object.
+    for directory, label in ((installation, "loose"), (cache_dir, "cache-loose")):
+        try:
+            files = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
+        except OSError as exc:
+            failure(str(directory), exc)
+            continue
+        for path in files:
+            if path.is_file() and _is_research_metadata(path.name):
+                try:
+                    save(Path(label) / path.name, str(path), path.read_bytes())
+                except OSError as exc:
+                    failure(str(path), exc)
+
+    try:
+        tocs = sorted(
+            (path for path in cache_dir.iterdir()
+             if path.is_file() and _METADATA_TOC_RE.fullmatch(path.name)),
+            key=lambda path: path.name.casefold(),
+        )
+    except OSError as exc:
+        failure(str(cache_dir), exc)
+        tocs = []
+    if not tocs:
+        record("No H/B/F TOCs found; only loose metadata could be inspected.")
+
+    for toc in tocs:
+        matched = False
+        try:
+            for index, entry in enumerate(iter_toc_entries(toc)):
+                logical = PurePosixPath(entry.logical_path)
+                if logical.parent.as_posix().casefold() not in {"/", "/cache.windows"}:
+                    continue
+                if not _is_research_metadata(logical.name):
+                    continue
+                matched = True
+                # Preserve multiple entries and H/B/F components separately.
+                # The ordinal also distinguishes duplicate paths within a TOC.
+                relative = Path("cached") / toc.stem / str(index) / logical.name
+                source = f"{entry.cache_path}; {entry.logical_path}; offset {entry.offset}"
+                try:
+                    save(relative, source, decompress_cache_entry(entry, oodle),
+                         diagnose_packages=toc.name[0].casefold() == "h")
+                except (OSError, RepairError) as exc:
+                    failure(source, exc)
+        except (OSError, RepairError) as exc:
+            failure(str(toc), exc)
+        if matched:
+            try:
+                save(Path("tocs") / toc.name, str(toc), toc.read_bytes(), metadata=False)
+            except OSError as exc:
+                failure(str(toc), exc)
+
+    expected = [
+        ("Warframe.x64.exe", {"warframe.x64.exe"}),
+        ("Packages.bin", {"packages.bin"}),
+        ("Dependancies.bin / Dependencies.bin", {"dependancies.bin", "dependencies.bin"}),
+        ("Languages.bin", {"languages.bin"}),
+        ("H.Cache.bin", {"h.cache.bin"}),
+        ("index.txt", {"index.txt"}),
+    ]
+    for label, names in expected:
+        if found.isdisjoint(names):
+            record(f"Not found: {label}")
+    if not any(_METADATA_B_CACHE_RE.fullmatch(name) for name in found):
+        record("Not found: B.Cache.*.bin manifests")
+    record("Installed cache payloads are not necessarily original CDN containers. "
+           "Missing CDN metadata may require an NCT capture.")
+    record(f"Exported {exported} metadata files; scanned {len(tocs)} TOCs; {errors} errors.")
+    (output / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    return 1 if errors or not exported else 0
 
 def _packages_u32(data: bytes, offset: int, what: str) -> int:
     if offset < 0 or offset + 4 > len(data):
@@ -5477,11 +5601,18 @@ def main() -> int:
             "current-session 404 fallback; logs are not read unless this option is supplied"
         ),
     )
-    parser.add_argument(
+    extraction_group = parser.add_mutually_exclusive_group()
+    extraction_group.add_argument(
+        "--extract-metadata",
+        type=Path,
+        metavar="OUTPUT_DIR",
+        help="collect available loose and cached build metadata for format research",
+    )
+    extraction_group.add_argument(
         "--extract-packages",
         type=Path,
         metavar="OUTPUT",
-        help="extract the root Packages.bin from installed Cache.Windows for format research",
+        help="extract only the root Packages.bin from installed Cache.Windows",
     )
     section_group = parser.add_mutually_exclusive_group()
     section_group.add_argument(
@@ -5532,14 +5663,16 @@ def main() -> int:
     try:
         args = parser.parse_args()
 
-        if args.extract_packages is not None:
+        if args.extract_metadata is not None or args.extract_packages is not None:
             if (
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
                 or args.base_fingerprint is not None
                 or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
             ):
-                parser.error("--extract-packages cannot be combined with repair arguments")
+                parser.error("metadata extraction cannot be combined with repair arguments")
+            if args.extract_metadata is not None:
+                return dump_research_metadata(Path(args.root), args.extract_metadata)
             return dump_packages_from_cache(Path(args.root), args.extract_packages)
 
         if args.patch_types_only and args.base is not None:

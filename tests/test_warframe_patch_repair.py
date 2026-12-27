@@ -344,6 +344,86 @@ class SeededPackagesTests(unittest.TestCase):
             with self.assertRaises(repair.PackagesAmbiguityError):
                 repair.extract_packages_from_cache(cache, object())
 
+class ResearchMetadataTests(unittest.TestCase):
+    @staticmethod
+    def write_cache(cache, name, entries):
+        data = bytearray()
+        toc = bytearray(struct.pack("<II", repair.TOC_MAGIC, 20))
+        for filename, payload in entries:
+            toc += repair.TOC_ENTRY.pack(len(data), 1, len(payload), len(payload),
+                                         0, 0, filename.encode("ascii"))
+            data += payload
+        (cache / (name + ".toc")).write_bytes(toc)
+        (cache / (name + ".cache")).write_bytes(data)
+
+    def test_extract_metadata_from_loose_and_cache_sources(self):
+        packages, _ = SeededPackagesTests.fixture(47)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            (root / "Warframe.x64.exe").write_bytes(b"exe")
+            (root / "index.txt").write_bytes(b"index")
+            (cache / "H.Cache.bin").write_bytes(b"meta")
+            (cache / "B.Cache.Windows_en.bin").write_bytes(b"english")
+            (cache / "B.Cache.NewFamily.bin").write_bytes(b"new")
+            self.write_cache(cache, "H.Misc", [
+                ("Packages.bin", packages), ("Dependancies.bin", b"dependencies"),
+                ("Unrelated.bin", b"ignore"), ("Packages.bin", packages),
+            ])
+            self.write_cache(cache, "B.Misc", [("Languages.bin", b"body")])
+            self.write_cache(cache, "F.Misc", [("Languages.bin", b"stream")])
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(cache, output), 0)
+            self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
+            self.assertEqual((output / "cache-loose/B.Cache.NewFamily.bin").read_bytes(), b"new")
+            self.assertEqual((output / "cached/H.Misc/0/Packages.bin").read_bytes(), packages)
+            self.assertEqual((output / "cached/H.Misc/3/Packages.bin").read_bytes(), packages)
+            self.assertEqual((output / "cached/H.Misc/1/Dependancies.bin").read_bytes(), b"dependencies")
+            self.assertEqual((output / "cached/B.Misc/0/Languages.bin").read_bytes(), b"body")
+            self.assertEqual((output / "cached/F.Misc/0/Languages.bin").read_bytes(), b"stream")
+            self.assertFalse(any(output.rglob("Unrelated.bin")))
+            self.assertEqual((output / "tocs/H.Misc.toc").read_bytes(), (cache / "H.Misc.toc").read_bytes())
+            report = (output / "report.txt").read_text(encoding="utf-8")
+            self.assertIn("version: 47", report)
+            self.assertIn("Seeded candidate: 1 entities", report)
+            self.assertIn("SHA-256", report)
+            self.assertNotIn("Not found: B.Cache", report)
+            with self.assertRaises(FileExistsError):
+                repair.dump_research_metadata(root, output)
+
+    def test_missing_cdn_metadata_is_reported_without_failing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "Cache.Windows").mkdir()
+            (root / "Warframe.x64.exe").write_bytes(b"exe")
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            report = (output / "report.txt").read_text(encoding="utf-8")
+            self.assertIn("Not found: H.Cache.bin", report)
+            self.assertIn("Not found: B.Cache.*.bin manifests", report)
+
+    def test_bad_toc_keeps_other_extracted_metadata_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            (root / "Warframe.x64.exe").write_bytes(b"exe")
+            (cache / "H.Bad.toc").write_bytes(b"bad")
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 1)
+            self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
+            self.assertIn("ERROR:", (output / "report.txt").read_text(encoding="utf-8"))
+
+    def test_extract_metadata_cli_without_base(self):
+        with patch.object(sys, "argv", ["repair", "game", "--extract-metadata", "out"]), \
+             patch.object(repair, "dump_research_metadata", return_value=0) as dump:
+            self.assertEqual(repair.main(), 0)
+            dump.assert_called_once_with(Path("game"), Path("out"))
+
 class TypeEvidenceTests(unittest.TestCase):
     @staticmethod
     def _observation(namespace: str, type_id: int) -> repair.ObservedObject:
