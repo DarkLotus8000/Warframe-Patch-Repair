@@ -15,6 +15,8 @@ size bit 28 using the >256 MiB U43 VideoTexture fixture against cache metadata, 
 fields, CachePlan.txt and a few size-nearby peer payloads. The hash-confirmed subset is the strongest evidence because it proves
 that the pre-U43 H entry is the same asset revision referenced by the U43 manifest.
 
+Run: py dump_u43_manifest_info.py "D:\\U43 Research"
+Use --cache-dir to select the base or --compare-manifest-dir for additional builds.
 Outputs are written to <root>\\u43_analysis_output unless --output is supplied.
 """
 from __future__ import annotations

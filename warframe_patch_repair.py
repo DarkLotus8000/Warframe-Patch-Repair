@@ -5452,7 +5452,8 @@ def repair_planned_manifest_downloads(
     def repair_one(asset: ManifestAsset):
         with _download_worker_context(cancel_event, overall_progress):
             _check_cancelled()
-            return asset.key, repair_manifest_asset(
+            asset_key = asset.key
+            return asset_key, repair_manifest_asset(
                 asset,
                 content_root=content_root,
                 source_content_root=source_content_root,
@@ -5465,7 +5466,7 @@ def repair_planned_manifest_downloads(
                 base_group_type_hint=base_group_type_hints.get(
                     (_namespace_group(asset.namespace), asset.logical_path)
                 ),
-                openwf_type_hint=openwf_hints.get(asset.key),
+                openwf_type_hint=openwf_hints.get(asset_key),
                 overall_progress=overall_progress,
             )
 
@@ -5581,9 +5582,6 @@ def _select_manifest_sections(
     if section_mode == "only-stripped":
         return [asset for asset in assets if asset.section == "stripped"]
     raise RepairError(f"Unknown manifest section mode: {section_mode}")
-
-def _manifest_object_keys(assets: list[ManifestAsset]) -> set[ManifestAssetKey]:
-    return {asset.key for asset in assets}
 
 def _requested_manifest_keys(objects: list[str]) -> set[ManifestAssetKey]:
     return {(match.group("namespace"), match.group("logical"), match.group("hash"))
@@ -6041,7 +6039,6 @@ def run(
         cached_results=preflight_results,
     )
     planned_download_files = len(planned_download_assets)
-    planned_download_keys = _manifest_object_keys(planned_download_assets)
     active_download_workers = min(download_workers, planned_download_files)
     plan_suffix = (
         f" | Workers: {active_download_workers}" if planned_download_files else ""
@@ -6063,10 +6060,7 @@ def run(
         if section_mode == "only-stripped"
         else "Completion" if full_completion else "FontCache"
     )
-    planned_download_results: dict[
-        ManifestAssetKey,
-        ManifestRepairResult,
-    ] = preflight_results
+    downloaded_results: dict[ManifestAssetKey, ManifestRepairResult] = {}
     if planned_download_files:
         overall_download_progress = OverallDownloadProgress(
             planned_download_bytes,
@@ -6086,8 +6080,6 @@ def run(
                 overall_progress=overall_download_progress,
                 workers=download_workers,
             )
-            planned_download_results.update(downloaded_results)
-            del downloaded_results
         finally:
             overall_download_progress.finish()
         print(
@@ -6097,6 +6089,8 @@ def run(
             f"{overall_download_progress.files_completed}/"
             f"{overall_download_progress.files_total} files"
         )
+
+    del planned_download_assets
 
     manifest_present = 0
     manifest_copied = 0
@@ -6109,7 +6103,10 @@ def run(
     }
     for asset in repair_assets:
         asset_key = asset.key
-        result = planned_download_results.get(asset_key)
+        result = downloaded_results.get(asset_key)
+        already_reported = result is not None
+        if result is None:
+            result = preflight_results.get(asset_key)
         if result is None:
             result = repair_manifest_asset(
                 asset,
@@ -6147,13 +6144,13 @@ def run(
             manifest_failed += 1
             manifest_section_results[asset.section]["failed"] += 1
 
-        if status != "present" and asset_key not in planned_download_keys:
+        if status != "present" and not already_reported:
             print(_manifest_result_message(asset, result), flush=True)
 
     openwf_objects = _strip_manifest_404s(
         openwf_objects, repair_asset_keys
     )
-    del planned_download_keys, planned_download_results, preflight_results, repair_asset_keys
+    del downloaded_results, preflight_results, repair_asset_keys
 
     if log_path is not None:
         print()
@@ -6426,7 +6423,7 @@ def main() -> int:
         "--download-workers",
         "--download-threads",
         type=int,
-        default=DEFAULT_DOWNLOAD_WORKERS,
+        default=None,
         metavar="N",
         help=(
             "parallel manifest CDN asset downloads "
@@ -6437,17 +6434,18 @@ def main() -> int:
 
     try:
         args = parser.parse_args()
-        try:
-            _validate_download_workers(args.download_workers)
-        except RepairError as exc:
-            parser.error(str(exc))
+        if args.download_workers is not None:
+            try:
+                _validate_download_workers(args.download_workers)
+            except RepairError as exc:
+                parser.error(str(exc))
 
         if args.extract_metadata is not None or args.extract_packages is not None:
             if (
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
                 or args.base_fingerprint is not None or args.type_cache is not None
-                or args.parallel_oodle or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
+                or args.parallel_oodle or args.download_workers is not None
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
             with windows_quick_edit_disabled():
@@ -6455,6 +6453,8 @@ def main() -> int:
                     return dump_research_metadata(Path(args.root), args.extract_metadata)
                 return dump_packages_from_cache(Path(args.root), args.extract_packages)
 
+        if args.download_workers is None:
+            args.download_workers = DEFAULT_DOWNLOAD_WORKERS
         if args.patch_types_only and args.base is not None:
             parser.error("base path cannot be combined with --patch-types-only")
         if args.patch_types_only and (args.no_stripped or args.only_stripped):

@@ -1,6 +1,5 @@
 # From the project root: py -B -m unittest discover -s tests -v
-# From this tests directory: py -B -m unittest discover -s . -v
-# Or run this file directly: py -B test_warframe_patch_repair.py -v
+# Or from tests/: py -B test_warframe_patch_repair.py -v
 from __future__ import annotations
 
 import base64
@@ -612,6 +611,21 @@ class ResearchMetadataTests(unittest.TestCase):
              patch.object(repair, "dump_research_metadata", return_value=0) as dump:
             self.assertEqual(repair.main(), 0)
             dump.assert_called_once_with(Path("game"), Path("out"))
+
+    def test_extract_modes_reject_explicit_default_worker_count(self):
+        for mode in ("--extract-metadata", "--extract-packages"):
+            for option in ("-w", "--download-workers", "--download-threads"):
+                argv = ["repair", "game", mode, "out", option, "2"]
+                with self.subTest(mode=mode, option=option), patch.object(sys, "argv", argv), \
+                        patch.object(repair, "dump_research_metadata") as metadata, \
+                        patch.object(repair, "dump_packages_from_cache") as packages, \
+                        redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as exc:
+                        repair.main()
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("cannot be combined with repair arguments", errors.getvalue())
+                    metadata.assert_not_called()
+                    packages.assert_not_called()
 
 class StrippedPreflightTests(unittest.TestCase):
     def test_verified_export_does_not_read_or_verify_source_twice(self):

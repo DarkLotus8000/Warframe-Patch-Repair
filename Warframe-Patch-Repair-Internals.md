@@ -210,7 +210,7 @@ cache set, emit large CSVs, compare unrelated builds and inspect experimental co
 turning those diagnostics into production dependencies. Proven format facts are folded back into
 this document and, where useful to repair correctness, into `warframe_patch_repair.py`.
 
-Download preflight, worker scheduling and progress accounting are described in §20.
+Download preflight, worker scheduling and progress accounting are described in §19.
 
 The parser reads the `u32 version` field explicitly and accepts only:
 
@@ -937,7 +937,7 @@ A hard-coded mapping snapshot from U44 would be convenient but dangerous:
 - native registrations can be added/removed;
 - a stale table can return a plausible-looking but wrong CDN URL.
 
-The matching executable is much closer to an authoritative description of the target build.
+Use the matching executable rather than a static type table.
 
 ## 16.2 PE sections used
 
@@ -1055,68 +1055,20 @@ manifest set.
 
 # 18. Section filtering and stripped assets
 
-## 18.1 Default mode
-
-All three manifest sections are selected:
-
-```text
-service
-packed
-stripped
-```
-
-## 18.2 `--no-stripped`
-
-The `stripped` section is excluded before base comparison.
-
-This matters because omitted stripped assets must not later appear as "unknown" and make the
-run incomplete.
-
-The option is non-destructive. If a stripped object is already present in the patch, the script
-does not delete it.
-
-## 18.3 `--only-stripped`
-
-Only stripped-section entries are selected and compared against the base.
-
-Changed/new stripped assets are exported to a **new separate output tree**:
-
-```text
-<output>/OpenWF/Content/...
-```
-
-The source patch is used as an evidence/source pool but is not modified. Before H.Cache/B.Cache
-completion, the script copies only the captured manifest metadata (`H.Cache.bin` and `B.Cache.*`)
-into a temporary staging directory. Any official H.Cache or missing B.Cache downloads are written
-there, the completed manifests are parsed, and the staging directory is removed before stripped
-asset repair begins. This keeps metadata recovery from mutating the source patch.
-
-If a required exact object already exists in the source patch and verifies, it is copied to the
-export. Otherwise the repairer resolves/downloads it normally.
-
-Without `--stripped-output`, the output directory is timestamped:
-
-```text
-YYYY-MM-DD_HH-MM-SS_stripped-assets
-```
-
-A custom destination must not already exist. This prevents accidental merging with an older
-export.
+Filter manifest sections before base comparison. Excluded assets do not count as
+unknown. `--no-stripped` never deletes captured objects. `--only-stripped` copies
+captured manifest metadata into temporary staging, recovers missing manifests there,
+then exports changed/new stripped assets into a separate new OpenWF/Content tree.
+Use verified source objects when available; otherwise download. Never modify the
+source patch in this mode.
 
 ---
 
-# 19. CachePlan.txt
-
-Not a correctness dependency: manifests supply target inventory and H caches
-supply base classification. NCT may use it as an accelerator only if its
-semantics are established.
-
----
-
-# 20. Download planning and execution
+# 19. Download planning and execution
 
 - Preflight uses the normal exact-object/type/verification rules. Sum
-  `info & 0x1FFFFFFF` for actual CDN candidates. Reuse final preflight results.
+  `info & 0x1FFFFFFF` for actual CDN candidates. Keep preflight and downloaded
+  results separate; no merged result table or duplicate planned-key index.
   Verified stripped exports may be copied from the preflight buffer; a planning
   call without a result consumer remains read-only. Free rejected buffers before
   downloading replacements or retrying failed verification. No persistent
@@ -1135,7 +1087,8 @@ semantics are established.
   Experimental `--parallel-oodle` permits independent calls from existing workers,
   not extra pools. Base disk reads stay ordered.
 - Aggregate progress tracks committed and active bytes, wire speed, ETA and file
-  count. Commit only after a successful atomic save; roll back provisional bytes
+  count. Active bytes are cumulative wire bytes minus settled-attempt bytes.
+  Commit only after a successful atomic save; roll back provisional bytes
   on retry or failed save. Adjust total for verified size discrepancies and
   exclude direct OpenWF fallback objects whose sizes are unknown.
   Permanent result rows are emitted in deterministic path order without limiting
@@ -1148,7 +1101,7 @@ semantics are established.
 
 ---
 
-# 21. Atomic writes and disk space
+# 20. Atomic writes and disk space
 
 Save verified objects to same-directory `.wfpr-*.tmp` files, then
 `os.replace()` the destination. Preserve the old object on failure/cancellation.
@@ -1163,7 +1116,7 @@ Loose non-parsed metadata is copied and SHA-256 hashed in 1 MiB chunks.
 
 ---
 
-# 22. Windows paths
+# 21. Windows paths
 
 Use absolute extended-length drive/UNC paths (\\?\ and \\?\UNC\) at repair
 and extraction roots before recursive enumeration. Validate ≤255 UTF-16 units per
@@ -1173,18 +1126,15 @@ rename asset filenames to accommodate legacy MAX_PATH.
 
 ---
 
-# 23. Console behavior
+# 22. Console behavior
 
-Reuse cyan counters and byte-progress rendering for scans, parsing, fingerprinting,
-verification, transfers and large exports. Throttle formatting as well as redraws;
-clear transient lines before nested operations or permanent messages. Erase stale
-tails without flicker, return the cursor to the visible end, and honor NO_COLOR.
-Disable transient rows for redirected output. Temporarily disable Windows
-QuickEdit during long work. Errors are normalized to one console line.
+Throttle transient cyan progress rendering and clear the row before permanent
+messages. Preserve deterministic result order, suppress nested worker progress,
+honor NO_COLOR and redirected output, and disable Windows QuickEdit during long work.
 
 ---
 
-# 24. CLI and base identity
+# 23. CLI and base identity
 
 See README and `--help` for current arguments. Standard argparse; no long-option
 abbreviation, normal mutually exclusive mode groups, and identical mode validation
@@ -1192,14 +1142,12 @@ in direct `run()` calls. Validate original base and explicitly supplied trace
 before modifying patch metadata. Stripped export requires a new output directory.
 
 The H.TOC fingerprint is SHA-256 over sorted H TOC names, lengths and bytes with
-a versioned preamble; reuse one read buffer. Optional `--base-fingerprint` must
-match before patch writes. It identifies TOC metadata only, not backing cache
-payloads, Steam depot authenticity or the entire game. Do not persist base
-CommonHeader results using TOC fingerprint alone.
+a versioned preamble. It identifies TOC metadata, not backing cache payloads or
+Steam depot authenticity. Do not persist CommonHeader results using it alone.
 
 ---
 
-# 25. Known U44 validation results
+# 24. Known U44 validation results
 
 The current design was developed using real U44 repair cases rather than synthetic format work
 alone.
@@ -1275,7 +1223,7 @@ The exact counts are historical validation evidence, not future invariants.
 
 ---
 
-# 26. Compatibility boundaries
+# 25. Compatibility boundaries
 
 Only validated formats are supported. A historical exact CDN object may no longer
 be served; a 404 differs from parser or type-resolution failure. Preserve original
@@ -1285,7 +1233,7 @@ replace matching-build EXE evidence with hard-coded mappings.
 
 ---
 
-# 27. U45 / future-build validation
+# 26. U45 / future-build validation
 
 1. Preserve the untouched Steam base, incomplete NCT target patch, matching
    executable, original H.Cache/B.Cache/Packages objects, NCT capture and
@@ -1324,23 +1272,7 @@ original stripped inventories, CDN sizes or exact manifest serialization.
 
 ---
 
-# 28. Validation
-
-Run `py -B -m unittest discover -s tests -v` from the repository root.
-Tests cover the parser boundaries, target identity, section selection,
-namespace/type ambiguity, cache reads and compression, downloads/retries,
-cancellation, atomic writes, extraction, long paths and progress behavior.
-See test source for individual cases rather than maintaining a duplicate list.
-
-Keep real fixtures (U43/U44 and newer) for parser validation, complete Windows
-repair/runtime tests, and representative HDD/SSD timing and peak-memory
-measurements before claiming performance improvements or enabling experimental
-concurrency by default. Synthetic fixtures alone do not prove native Oodle
-behavior, new-build format compatibility or client acceptance.
-
----
-
-# 29. NCT / NPT integration
+# 27. NCT / NPT integration
 
 NCT v2 is intended to integrate repair for incomplete captures. The standalone
 tool remains a recovery path, format reference and regression oracle. NPT handles
@@ -1350,7 +1282,7 @@ coverage before downloading missing assets.
 
 ---
 
-# 30. Research provenance for the integrated EXE type extractor
+# 28. Research provenance for the integrated EXE type extractor
 
 The one-file `_WarframeTypeExtractor` did not originate as a fresh speculative implementation in
 this repair script. It was adapted from two project research-reference scripts retained during

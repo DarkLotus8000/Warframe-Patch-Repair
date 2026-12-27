@@ -44,7 +44,7 @@ The script attempts to recover missing target manifests and assets. Unverified m
 | `-n`, `--no-stripped` | Exclude stripped assets. |
 | `-s`, `--only-stripped` | Export changed/new stripped assets without modifying the source patch. |
 | `-o`, `--stripped-output <path>` | Specify a new output directory for stripped assets. |
-| `--base-fingerprint <SHA256>` | Require a matching original-base TOC fingerprint. |
+| `--base-fingerprint <SHA256>` | Require the previously recorded H.TOC fingerprint of a verified base, not its entire installation. |
 | `--type-cache <directory>` | Cache executable type analysis for repeated runs. |
 | `--parallel-oodle` | Experimental concurrent Oodle decompression. |
 | `-w <N>`, `--download-workers <N>`, `--download-threads <N>` | Download threads (1–1024; default 2). |
@@ -59,20 +59,11 @@ py warframe_patch_repair.py <patch> <base> -s -o "D:\Exports\U44-stripped"
 py warframe_patch_repair.py <patch> <base> -l "D:\OpenWF\trace.log"
 py warframe_patch_repair.py <patch> <base> --type-cache "D:\WFPR-TypeCache"
 py warframe_patch_repair.py <patch> <base> -w 4
+py warframe_patch_repair.py <patch> <base> --base-fingerprint <SHA256>
 py warframe_patch_repair.py <patch> --patch-types-only
 ```
 
 Higher worker counts can consume substantially more RAM and may reduce throughput. Concurrent Oodle decoding is experimental and disabled by default.
-
-### Original-base fingerprint
-
-Normal repair prints the base's H.TOC fingerprint. After independently verifying the original base, record it for future runs:
-
-```text
-py warframe_patch_repair.py <patch> <base> --base-fingerprint <SHA256>
-```
-
-A mismatch aborts before patch modification. The fingerprint verifies TOC metadata only, not the entire installation.
 
 ## Metadata extraction
 
@@ -93,18 +84,3 @@ py warframe_patch_repair.py "D:\Warframe\Live" --extract-packages "Packages.bin"
 
 Neither extraction mode downloads files or modifies the installation.
 
-## U43 research helper
-
-`dump_u43_manifest_info.py` compares final-U43 manifests against a pre-U43 Steam base. The research directory must contain the relevant `Cache.Windows` and `B.Cache` files.
-
-```text
-py dump_u43_manifest_info.py "D:\U43 Research"
-```
-
-Use `--cache-dir` to select the base if multiple Cache.Windows directories exist, or `--compare-manifest-dir` to include additional builds. Results are saved in `u43_analysis_output`.
-
-## Tests
-
-```text
-py -B -m unittest discover -s tests -v
-```
