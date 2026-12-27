@@ -210,7 +210,7 @@ cache set, emit large CSVs, compare unrelated builds and inspect experimental co
 turning those diagnostics into production dependencies. Proven format facts are folded back into
 this document and, where useful to repair correctness, into `warframe_patch_repair.py`.
 
-Download preflight, worker scheduling and progress accounting are described in §25.
+Download preflight, worker scheduling and progress accounting are described in §20.
 
 The parser reads the `u32 version` field explicitly and accepts only:
 
