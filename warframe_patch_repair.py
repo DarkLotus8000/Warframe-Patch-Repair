@@ -2163,14 +2163,10 @@ def _decompress_oodle_payload(
             if offset + 8 > len(payload):
                 raise RepairError("Truncated Oodle block header.")
 
-            block_info = payload[offset:offset + 8]
+            num1, num2 = struct.unpack_from(">II", payload, offset)
             offset += 8
-
-            if block_info[0] != 0x80 or (block_info[7] & 0x0F) != 0x01:
+            if num1 >> 24 != 0x80 or (num2 & 0x0F) != 0x01:
                 raise RepairError("Unexpected Oodle block header.")
-
-            num1 = int.from_bytes(block_info[:4], "big")
-            num2 = int.from_bytes(block_info[4:], "big")
             compressed_size = (num1 >> 2) & 0xFFFFFF
             decompressed_size = (num2 >> 5) & 0xFFFFFF
 
@@ -2189,9 +2185,11 @@ def _decompress_oodle_payload(
             decoded = oodle.decompress(block, decompressed_size)
             if len(decoded) != decompressed_size:
                 raise RepairError("Oodle block decompressed length mismatch.")
-            output.extend(decoded)
             if progress is not None:
                 progress.update(decompressed_size)
+            if not output and decompressed_size == expected_size and offset == len(payload):
+                return decoded
+            output.extend(decoded)
     finally:
         if progress is not None:
             progress.finish()
@@ -3392,19 +3390,13 @@ def find_cache_windows_dir(target_root: Path) -> Path | None:
         raise RepairError(f"Could not enumerate {target_root} while locating Cache.Windows: {exc}") from exc
     return None
 
-def _warframe_block_lens(data: bytes, offset: int) -> tuple[int, int]:
-    if offset + 8 > len(data):
+def _warframe_block_lens(data: bytes | bytearray, offset: int) -> tuple[int, int]:
+    if offset < 0 or offset + 8 > len(data):
         return 0, 0
-
-    info = data[offset:offset + 8]
-    if info[0] != 0x80 or (info[7] & 0x0F) != 0x01:
+    num1, num2 = struct.unpack_from(">II", data, offset)
+    if num1 >> 24 != 0x80 or (num2 & 0x0F) != 0x01:
         return 0, 0
-
-    num1 = int.from_bytes(info[:4], "big")
-    num2 = int.from_bytes(info[4:], "big")
-    compressed_len = (num1 >> 2) & 0xFFFFFF
-    decompressed_len = (num2 >> 5) & 0xFFFFFF
-    return compressed_len, decompressed_len
+    return (num1 >> 2) & 0xFFFFFF, (num2 >> 5) & 0xFFFFFF
 
 def _read_cache_entry_from_stream(entry: CacheEntry, file: BinaryIO, cache_size: int) -> bytes:
     if min(entry.offset, entry.compressed_len, entry.length) < 0:
@@ -3492,9 +3484,11 @@ def _decode_cache_entry(
 
             if len(decompressed) != decompressed_len:
                 raise RepairError("Cache.Windows block decompressed length mismatch.")
-            output.extend(decompressed)
             if progress is not None:
                 progress.update(decompressed_len)
+            if not output and decompressed_len == entry.length:
+                return decompressed
+            output.extend(decompressed)
 
             if compressed_len == entry.compressed_len and block_start == 0:
                 break
@@ -3689,6 +3683,7 @@ class BaseHeaderCache:
         self._stream: BinaryIO | None = None
         self._stream_path: Path | None = None
         self._stream_size = 0
+        self._missing_archives: dict[Path, str] = {}
 
         if target_keys:
             self._scan(target_keys)
@@ -3758,6 +3753,11 @@ class BaseHeaderCache:
                 self._stream_path = entry.cache_path
             assert self._stream is not None
             raw = _read_cache_entry_from_stream(entry, self._stream, self._stream_size)
+        except FileNotFoundError as exc:
+            self.close()
+            reason = f"Could not read {entry.cache_path}: {exc}"
+            self._missing_archives[entry.cache_path] = reason
+            raise RepairError(reason) from exc
         except OSError as exc:
             self.close()
             raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
@@ -3774,6 +3774,13 @@ class BaseHeaderCache:
         if entries is None:
             return result, had_read_error
         for entry in entries if isinstance(entries, list) else (entries,):
+            # The original base must remain unchanged during comparison.
+            if self._missing_archives:
+                reason = self._missing_archives.get(entry.cache_path)
+                if reason is not None:
+                    had_read_error = True
+                    self.read_errors[(entry.cache_path.name, reason)] += 1
+                    continue
             try:
                 header = self._read_header(entry)
             except RepairError as exc:

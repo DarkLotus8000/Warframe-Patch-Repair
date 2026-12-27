@@ -666,8 +666,9 @@ evidence for actual repair candidates, including proactive FontCache.
 
 Base indexing retains a single CacheEntry per ordinary path, promoting it to a
 list only for duplicates. Compare raw 16-byte hashes; visit assets in archive/offset
-order, reuse one stream and read repeated target paths once. Do not retain a
-separate per-target-hash classification cache.
+order, reuse one stream and read repeated target paths once. Remember missing
+archives for this immutable-base scan. Return complete single-block decode
+buffers directly. Do not retain a separate per-target-hash classification cache.
 
 ---
 

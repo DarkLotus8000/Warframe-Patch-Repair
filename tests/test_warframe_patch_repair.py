@@ -694,6 +694,21 @@ class BaseComparisonTests(unittest.TestCase):
                 changed, unchanged, unknown, _ = repair.classify_manifest_against_base(assets, base)
             self.assertEqual((changed, unchanged, unknown), ([], 3, 0))
 
+    def test_missing_base_archive_is_opened_only_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"B")
+            (root / "H.Misc.toc").write_bytes(toc)
+            base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/B")}, object())
+            assets = [self.asset("A", bytes(16)), self.asset("B", bytes(16))]
+            with patch.object(Path, "open", side_effect=FileNotFoundError("missing")) as opened, \
+                    redirect_stdout(io.StringIO()):
+                changed, unchanged, unknown, hints = repair.classify_manifest_against_base(assets, base)
+            opened.assert_called_once()
+            self.assertEqual((changed, unchanged, unknown, hints), ([], 0, 2, {}))
+
     def test_partial_toc_does_not_prove_changed_or_new(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -2004,6 +2019,19 @@ class ShccOodleTests(unittest.TestCase):
         ):
             repair._decompress_oodle_payload(payload, decompressed_size, FakeOodle())
 
+    def test_single_block_decode_reuses_decoder_output(self):
+        decoded = b"decoded" * 100
+        block = b"\x8Ctest"
+        framed = struct.pack(">II", 0x80000000 | (len(block) << 2), (len(decoded) << 5) | 1) + block
+
+        class Decoder:
+            def decompress(self, _block, _size):
+                return decoded
+
+        self.assertIs(repair._decompress_oodle_payload(framed, len(decoded), Decoder()), decoded)
+        entry = repair.CacheEntry(Path("unused"), "/Asset", 0, len(framed), len(decoded))
+        self.assertIs(repair._decode_cache_entry(entry, framed, Decoder()), decoded)
+
     def test_shcc_oodle_rejects_wrong_individual_output_length(self):
         block = b"\x8Ctest"
         framed = (0x80000000 | (len(block) << 2)).to_bytes(4, "big")
@@ -3034,7 +3062,8 @@ class DownloadPlanningTests(unittest.TestCase):
                         overall_progress=progress,
                     )
         self.assertEqual(fake_curl.created, 1)
-        self.assertIn(fake_curl.XFERINFOFUNCTION, fake_curl.handles[0].options)
+        self.assertIn(fake_curl.XFERINFOFUNCTION, fake_curl.handles[0].history[0])
+        self.assertEqual(fake_curl.handles[0].options, {})
         self.assertEqual(progress.completed, 0)
 
     def test_redirected_output_not_colored_from_stale_stream_cache(self) -> None:
