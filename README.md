@@ -53,13 +53,13 @@ The output directory must not exist.
   and decompressed installed metadata entries; separate cache components and duplicate
   entries remain separate. If decoding fails, the original stored bytes are retained
   as `.raw` when readable.
-- `tocs/`: TOCs containing matching metadata entries.
+- `tocs/`: TOCs containing matching metadata entries, or a bounded prefix of an unreadable-format TOC for research.
 - `samples/`: up to one small stored and one small compressed ordinary asset per
   archive (64 KiB maximum per stored or decoded entry), with original bytes and
   decoded data when different. H samples also provide hash/type observations where
   the CommonHeader layout permits. The scanner reads only these selected payloads.
 - `report.txt`: source archive/path/offset, sizes, SHA-256, scanned TOC counts,
-  Packages diagnostics, missing installed metadata and actual errors.
+  TOC magic/version, Packages diagnostics, missing installed metadata and actual errors.
 
 H.Cache.bin, B.Cache.*.bin and index.txt are update/CDN metadata, not expected
 installed cache entries. Obtain them separately from an NCT capture of the

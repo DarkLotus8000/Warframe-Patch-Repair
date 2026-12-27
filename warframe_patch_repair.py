@@ -3054,7 +3054,9 @@ def iter_toc_entries(toc_path: Path):
         data = toc_path.read_bytes()
     except OSError as exc:
         raise RepairError(f"Could not read {toc_path}: {exc}") from exc
+    yield from _iter_toc_entries(toc_path, data)
 
+def _iter_toc_entries(toc_path: Path, data: bytes):
     if len(data) < 8 or (len(data) - 8) % TOC_ENTRY.size != 0:
         raise RepairError(f"Unexpected TOC size: {toc_path}")
 
@@ -3748,8 +3750,13 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         # archive. No payload reads are needed for selecting the samples.
         selected: dict[str, CacheEntry] = {}
         is_header = toc.name[0].casefold() == "h"
+        toc_data = None
         try:
-            for index, entry in enumerate(iter_toc_entries(toc)):
+            toc_data = toc.read_bytes()
+            if len(toc_data) >= 8:
+                magic, version = struct.unpack_from("<II", toc_data)
+                report.append(f"TOC {toc.name}; magic 0x{magic:08X}; version {version}; {len(toc_data):,} bytes")
+            for index, entry in enumerate(_iter_toc_entries(toc, toc_data)):
                 count += 1
                 parent, _, name = entry.logical_path.rpartition("/")
                 if parent.casefold() in {"", "/cache.windows"} and name.casefold() in _CACHE_METADATA_NAMES:
@@ -3778,10 +3785,15 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                     selected.setdefault(kind, entry)
         except (OSError, RepairError) as exc:
             failure(toc.name, exc)
+            if toc_data is not None and not matched:
+                try:
+                    save(Path("tocs") / (toc.name + ".prefix"), toc.name, toc_data[:4096])
+                except OSError as save_error:
+                    failure(toc.name, save_error)
         report.append(f"TOC {toc.name}; {count:,} live entries scanned")
-        if matched:
+        if matched and toc_data is not None:
             try:
-                save(Path("tocs") / toc.name, toc.name, toc.read_bytes())
+                save(Path("tocs") / toc.name, toc.name, toc_data)
             except OSError as exc:
                 failure(toc.name, exc)
 
@@ -3965,8 +3977,10 @@ def _parse_packages_v46_entity_table(
     return parents, directory_blocks, offset
 
 
-def _locate_packages_seeded(data: bytes) -> tuple[int, int, int]:
-    """Locate a v46-style directory table using LotusLib's calculated padding.
+def _parse_packages_seeded(
+    data: bytes, *, collect_parents: bool
+) -> tuple[int, int, int, dict[str, str], int]:
+    """Locate and validate a v46-style table using LotusLib's calculated padding.
 
     Also usable for diagnostics on newer versions; this does not establish
     support for those versions in the production repair path.
@@ -4032,12 +4046,16 @@ def _locate_packages_seeded(data: bytes) -> tuple[int, int, int]:
         raise RepairError(f"Unreasonable Packages.bin entity count: {entity_count}.")
     padding(0xF)
 
-    _, _, end_offset = _parse_packages_v46_entity_table(
-        data, offset, entity_count, collect_parents=False
+    parents, directory_blocks, end_offset = _parse_packages_v46_entity_table(
+        data, offset, entity_count, collect_parents=collect_parents
     )
     if len(data) - end_offset > 4096:
         raise RepairError("Seeded Packages.bin table left too many unexplained trailing bytes.")
-    return version, entity_count, offset
+    return version, entity_count, offset, parents, directory_blocks
+
+def _locate_packages_seeded(data: bytes) -> tuple[int, int, int]:
+    version, count, offset, _, _ = _parse_packages_seeded(data, collect_parents=False)
+    return version, count, offset
 
 def _locate_packages_v46(data: bytes) -> tuple[int, int, int]:
     """Return (version, entity_count, entity_table_offset) for Packages.bin v46.
@@ -4069,14 +4087,6 @@ def _locate_packages_v46(data: bytes) -> tuple[int, int, int]:
         )
     if _packages_u32(data, 24, "flags") != 1:
         raise RepairError("Unsupported Packages.bin flags value.")
-
-    # Prefer calculated offsets when they pass the complete table validation.
-    # Retain the real-U44-validated structural locator until real samples
-    # establish that the seeded layout also covers the supported builds.
-    try:
-        return _locate_packages_seeded(data)
-    except RepairError:
-        pass
 
     magic = b"\x37\xA4\x30\xEC"
     search_from = 2048
@@ -4141,13 +4151,20 @@ def _locate_packages_v46(data: bytes) -> tuple[int, int, int]:
     )
 
 def _read_packages_parent_index_v46(data: bytes) -> PackagesParentIndex:
-    version, entity_count, table_offset = _locate_packages_v46(data)
-    parents, directory_blocks, _end_offset = _parse_packages_v46_entity_table(
-        data,
-        table_offset,
-        entity_count,
-        collect_parents=True,
-    )
+    # The deterministic path can validate and collect parents in a single pass.
+    # Keep the original v46 version and size boundary, and retain the real-U44
+    # structural locator if seeded parsing fails.
+    try:
+        if len(data) < 8192 or _packages_u32(data, 20, "version") != 46:
+            raise RepairError("Not a supported v46 Packages.bin.")
+        version, entity_count, _, parents, directory_blocks = _parse_packages_seeded(
+            data, collect_parents=True
+        )
+    except RepairError:
+        version, entity_count, table_offset = _locate_packages_v46(data)
+        parents, directory_blocks, _end_offset = _parse_packages_v46_entity_table(
+            data, table_offset, entity_count, collect_parents=True
+        )
 
     return PackagesParentIndex(
         version=version,

@@ -295,7 +295,21 @@ class SeededPackagesTests(unittest.TestCase):
     def test_seeded_v46_locator_and_parent_mapping(self):
         data, offset = self.fixture()
         self.assertEqual(repair._locate_packages_seeded(data), (46, 1, offset))
-        self.assertEqual(repair._read_packages_parent_index(data).parents,
+        with patch.object(repair, "_parse_packages_v46_entity_table",
+                          wraps=repair._parse_packages_v46_entity_table) as parse:
+            self.assertEqual(repair._read_packages_parent_index(data).parents,
+                             {"/Lotus/Child": "/Lotus/Parent"})
+        self.assertEqual(parse.call_count, 1)
+
+    def test_v46_dictionary_fallback_remains_available(self):
+        data, offset = self.fixture()
+        compressed = b"\x37\xA4\x30\xEC" + bytes(8192)
+        old_layout = packages_header(46) + bytes(4096)
+        old_layout += struct.pack("<I", len(compressed)) + compressed
+        old_layout += struct.pack("<I", 1) + bytes(15) + data[offset:]
+        with self.assertRaises(repair.RepairError):
+            repair._locate_packages_seeded(old_layout)
+        self.assertEqual(repair._read_packages_parent_index(old_layout).parents,
                          {"/Lotus/Child": "/Lotus/Parent"})
 
     def test_seeded_new_version_diagnostic_does_not_enable_repair(self):
@@ -419,6 +433,7 @@ class ResearchMetadataTests(unittest.TestCase):
                 self.assertEqual(repair.dump_research_metadata(root, output), 1)
             self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
             self.assertIn("ERROR:", (output / "report.txt").read_text(encoding="utf-8"))
+            self.assertEqual((output / "tocs/H.Bad.toc.prefix").read_bytes(), b"bad")
 
     def test_samples_preserve_raw_data_and_nonstandard_header_is_not_an_error(self):
         with tempfile.TemporaryDirectory() as temp:

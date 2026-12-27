@@ -1133,7 +1133,8 @@ It reads the u32 seed following flags, advances the unsigned 64-bit MMIX LCG
 masked with 0xFF, 0x3FF, 0x3FF, 0x3FF and 0xF before the reference count,
 compression buffers and entity table respectively. It bounds every skipped
 region, validates the dictionary and parses the complete advertised directory
-table before accepting a candidate. The existing U44-validated structural
+table before accepting a candidate. The normal seeded repair path collects parents
+while validating the table, avoiding a second traversal. The existing U44-validated structural
 locator remains the fallback if this calculation fails; real fixtures must
 confirm the new locator before that fallback is removed.
 
