@@ -3068,19 +3068,13 @@ def iter_toc_entries(toc_path: Path):
     directories: list[str] = [""]
     cache_path = toc_path.with_suffix(".cache")
 
-    offset = 8
-    while offset < len(data):
-        (
-            cache_offset,
-            timestamp,
-            compressed_len,
-            length,
-            _reserved,
-            parent_dir_index,
-            raw_name,
-        ) = TOC_ENTRY.unpack_from(data, offset)
-        offset += TOC_ENTRY.size
-
+    for (
+        cache_offset, timestamp, compressed_len, length, _reserved,
+        parent_dir_index, raw_name,
+    ) in TOC_ENTRY.iter_unpack(memoryview(data)[8:]):
+        if cache_offset != -1 and timestamp == 0:
+            # Deleted/duplicate entries need not have usable live-file metadata.
+            continue
         name = _decode_toc_name(raw_name)
         if not name:
             continue
@@ -3094,10 +3088,6 @@ def iter_toc_entries(toc_path: Path):
 
         if cache_offset == -1:
             directories.append(logical_path)
-            continue
-
-        if timestamp == 0:
-            # LotusLib treats this as a deleted/duplicate TOC entry.
             continue
 
         if cache_offset < 0:
@@ -3157,6 +3147,8 @@ def _warframe_block_lens(data: bytes, offset: int) -> tuple[int, int]:
     return compressed_len, decompressed_len
 
 def read_cache_entry_raw(entry: CacheEntry) -> bytes:
+    if min(entry.offset, entry.compressed_len, entry.length) < 0:
+        raise RepairError(f"Negative Cache.Windows entry field for {entry.logical_path}.")
     if not entry.cache_path.is_file():
         raise RepairError(f"Matching cache file is missing: {entry.cache_path}")
 
@@ -3182,7 +3174,11 @@ def read_cache_entry_raw(entry: CacheEntry) -> bytes:
     return data
 
 def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
-    raw = read_cache_entry_raw(entry)
+    return _decode_cache_entry(entry, read_cache_entry_raw(entry), oodle)
+
+def _decode_cache_entry(entry: CacheEntry, raw: bytes, oodle: Oodle) -> bytes:
+    if len(raw) != entry.compressed_len:
+        raise RepairError("Cache.Windows raw entry length mismatch.")
     if entry.compressed_len == entry.length:
         return raw
 
@@ -3193,7 +3189,10 @@ def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
         compressed_len, decompressed_len = _warframe_block_lens(raw, pos)
 
         if compressed_len == 0 and decompressed_len == 0:
-            # LotusLib falls back to treating the whole entry as one block.
+            # An unframed entry may be one block; never restart an entry after
+            # consuming a valid frame.
+            if pos != 0:
+                raise RepairError("Truncated or invalid subsequent Cache.Windows block header.")
             compressed_len = entry.compressed_len
             decompressed_len = entry.length
             block_start = 0
@@ -3205,6 +3204,8 @@ def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
                 raise RepairError("Truncated Cache.Windows compressed block.")
             pos = block_end
 
+        if decompressed_len <= 0 or decompressed_len > entry.length - len(output):
+            raise RepairError("Invalid Cache.Windows decompressed block length.")
         block = raw[block_start:block_start + compressed_len]
         if not block:
             raise RepairError("Empty Cache.Windows compressed block.")
@@ -3221,6 +3222,8 @@ def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
                 "the tested modern format is raw/stored or Oodle (0x8C)."
             )
 
+        if len(decompressed) != decompressed_len:
+            raise RepairError("Cache.Windows block decompressed length mismatch.")
         output.extend(decompressed)
 
         if compressed_len == entry.compressed_len and block_start == 0:
@@ -3670,124 +3673,170 @@ def _packages_diagnostics(data: bytes) -> list[str]:
         lines.append(f"Version {version} remains unsupported in normal repair pending real-data validation.")
     return lines
 
-_METADATA_NAMES = {
-    "warframe.x64.exe", "packages.bin", "dependancies.bin",
-    "dependencies.bin", "languages.bin", "h.cache.bin", "index.txt",
-}
-_METADATA_B_CACHE_RE = re.compile(r"B\.Cache\.[A-Za-z0-9_]+\.bin", re.IGNORECASE)
+_CACHE_METADATA_NAMES = {"packages.bin", "dependancies.bin", "dependencies.bin", "languages.bin"}
+_LOOSE_METADATA_NAMES = _CACHE_METADATA_NAMES | {"warframe.x64.exe", "buildlabel.txt"}
 _METADATA_TOC_RE = re.compile(r"[HBF]\..+\.toc", re.IGNORECASE)
-
-def _is_research_metadata(name: str) -> bool:
-    return name.casefold() in _METADATA_NAMES or _METADATA_B_CACHE_RE.fullmatch(name) is not None
+_METADATA_SAMPLE_LIMIT = 64 * 1024
 
 def dump_research_metadata(root: Path, output: Path) -> int:
-    """Collect available loose and cached metadata without contacting the CDN."""
+    """Collect installed metadata and bounded cache format samples, without CDN requests."""
     cache_dir = find_cache_windows_dir(root)
     if cache_dir is None:
         raise RepairError(f"No Cache.Windows directory found in {root}.")
-    installation = cache_dir.parent
     output.mkdir()
-    report = [f"Installation: {installation.resolve()}", f"Cache.Windows: {cache_dir.resolve()}"]
+    report: list[str] = []
     found: set[str] = set()
-    exported = 0
-    errors = 0
+    exported = samples = errors = sample_notes = 0
     oodle = Oodle()
-
-    def record(line: str) -> None:
-        report.append(line)
-        print(f"[Metadata] {line}")
 
     def failure(source: str, exc: Exception) -> None:
         nonlocal errors
         errors += 1
-        record(f"ERROR: {source}; {exc}")
+        report.append(f"ERROR: {source}; {exc}")
 
-    def save(relative: Path, source: str, data: bytes, *, metadata: bool = True,
-             diagnose_packages: bool = True) -> None:
-        nonlocal exported
+    def save(relative: Path, source: str, data: bytes) -> None:
         destination = output / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("xb") as file:
             file.write(data)
-        record(f"{relative.as_posix()}; {len(data):,} bytes; SHA-256 {hashlib.sha256(data).hexdigest()}; source: {source}")
-        if metadata:
-            exported += 1
-            found.add(relative.name.casefold())
-            if diagnose_packages and relative.name.casefold() == "packages.bin":
-                for line in _packages_diagnostics(data):
-                    record(f"  {line}")
+        report.append(f"{relative.as_posix()}; {len(data):,} bytes; "
+                      f"SHA-256 {hashlib.sha256(data).hexdigest()}; source: {source}")
 
-    # Keep loose files and cache payloads separate; matching names do not prove
-    # identical content or that an installed payload is the original CDN object.
-    for directory, label in ((installation, "loose"), (cache_dir, "cache-loose")):
+    def save_metadata(relative: Path, source: str, data: bytes, *, packages_header: bool) -> None:
+        nonlocal exported
+        save(relative, source, data)
+        exported += 1
+        found.add(relative.name.casefold())
+        if packages_header and relative.name.casefold() == "packages.bin":
+            report.extend(f"  {line}" for line in _packages_diagnostics(data))
+
+    def entry_source(entry: CacheEntry) -> str:
+        return (f"{entry.cache_path.name}; {entry.logical_path}; offset {entry.offset}; "
+                f"stored {entry.compressed_len}; decoded {entry.length}")
+
+    print("[Metadata] Scanning installed metadata and cache TOCs...")
+    # CDN manifests and index.txt belong to the update capture, not this scan.
+    for directory, label in ((cache_dir.parent, "loose"), (cache_dir, "cache-loose")):
         try:
             files = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
         except OSError as exc:
-            failure(str(directory), exc)
+            failure(label, exc)
             continue
         for path in files:
-            if path.is_file() and _is_research_metadata(path.name):
-                try:
-                    save(Path(label) / path.name, str(path), path.read_bytes())
-                except OSError as exc:
-                    failure(str(path), exc)
+            if path.name.casefold() not in _LOOSE_METADATA_NAMES or not path.is_file():
+                continue
+            try:
+                save_metadata(Path(label) / path.name, path.name, path.read_bytes(),
+                              packages_header=True)
+            except OSError as exc:
+                failure(path.name, exc)
 
     try:
         tocs = sorted(
             (path for path in cache_dir.iterdir()
-             if path.is_file() and _METADATA_TOC_RE.fullmatch(path.name)),
+             if _METADATA_TOC_RE.fullmatch(path.name) and path.is_file()),
             key=lambda path: path.name.casefold(),
         )
     except OSError as exc:
-        failure(str(cache_dir), exc)
+        failure("Cache.Windows", exc)
         tocs = []
-    if not tocs:
-        record("No H/B/F TOCs found; only loose metadata could be inspected.")
 
     for toc in tocs:
         matched = False
+        count = 0
+        # At most one small stored and one small compressed ordinary asset per
+        # archive. No payload reads are needed for selecting the samples.
+        selected: dict[str, CacheEntry] = {}
+        is_header = toc.name[0].casefold() == "h"
         try:
             for index, entry in enumerate(iter_toc_entries(toc)):
-                logical = PurePosixPath(entry.logical_path)
-                if logical.parent.as_posix().casefold() not in {"/", "/cache.windows"}:
+                count += 1
+                parent, _, name = entry.logical_path.rpartition("/")
+                if parent.casefold() in {"", "/cache.windows"} and name.casefold() in _CACHE_METADATA_NAMES:
+                    matched = True
+                    relative = Path("cached") / toc.stem / str(index) / name
+                    source = entry_source(entry)
+                    try:
+                        raw = read_cache_entry_raw(entry)
+                        try:
+                            data = _decode_cache_entry(entry, raw, oodle)
+                        except RepairError:
+                            # Retain exact compressed bytes if a new codec or
+                            # framing change prevents extraction.
+                            save(relative.with_suffix(relative.suffix + ".raw"), source, raw)
+                            raise
+                        save_metadata(relative, source, data, packages_header=is_header)
+                    except (OSError, RepairError) as exc:
+                        failure(source, exc)
                     continue
-                if not _is_research_metadata(logical.name):
+                if len(selected) == 2:
                     continue
-                matched = True
-                # Preserve multiple entries and H/B/F components separately.
-                # The ordinal also distinguishes duplicate paths within a TOC.
-                relative = Path("cached") / toc.stem / str(index) / logical.name
-                source = f"{entry.cache_path}; {entry.logical_path}; offset {entry.offset}"
-                try:
-                    save(relative, source, decompress_cache_entry(entry, oodle),
-                         diagnose_packages=toc.name[0].casefold() == "h")
-                except (OSError, RepairError) as exc:
-                    failure(source, exc)
+                if (16 <= entry.length <= _METADATA_SAMPLE_LIMIT
+                        and 0 < entry.compressed_len <= _METADATA_SAMPLE_LIMIT
+                        and entry.logical_path.startswith(("/Lotus/", "/EE/"))):
+                    kind = "stored" if entry.compressed_len == entry.length else "compressed"
+                    selected.setdefault(kind, entry)
         except (OSError, RepairError) as exc:
-            failure(str(toc), exc)
+            failure(toc.name, exc)
+        report.append(f"TOC {toc.name}; {count:,} live entries scanned")
         if matched:
             try:
-                save(Path("tocs") / toc.name, str(toc), toc.read_bytes(), metadata=False)
+                save(Path("tocs") / toc.name, toc.name, toc.read_bytes())
             except OSError as exc:
-                failure(str(toc), exc)
+                failure(toc.name, exc)
 
-    expected = [
-        ("Warframe.x64.exe", {"warframe.x64.exe"}),
-        ("Packages.bin", {"packages.bin"}),
-        ("Dependancies.bin / Dependencies.bin", {"dependancies.bin", "dependencies.bin"}),
-        ("Languages.bin", {"languages.bin"}),
-        ("H.Cache.bin", {"h.cache.bin"}),
-        ("index.txt", {"index.txt"}),
-    ]
-    for label, names in expected:
-        if found.isdisjoint(names):
-            record(f"Not found: {label}")
-    if not any(_METADATA_B_CACHE_RE.fullmatch(name) for name in found):
-        record("Not found: B.Cache.*.bin manifests")
-    record("Installed cache payloads are not necessarily original CDN containers. "
-           "Missing CDN metadata may require an NCT capture.")
-    record(f"Exported {exported} metadata files; scanned {len(tocs)} TOCs; {errors} errors.")
+        for kind, entry in sorted(selected.items(), key=lambda item: item[1].offset):
+            source = entry_source(entry)
+            prefix = Path("samples") / toc.stem / kind
+            try:
+                raw = read_cache_entry_raw(entry)
+                save(prefix.with_suffix(".raw"), source, raw)
+                samples += 1
+            except (OSError, RepairError) as exc:
+                failure(source, exc)
+                continue
+            try:
+                data = _decode_cache_entry(entry, raw, oodle)
+            except RepairError as exc:
+                sample_notes += 1
+                report.append(f"Sample decode unavailable: {source}; {exc}")
+                continue
+            try:
+                if raw != data:
+                    save(prefix.with_suffix(".bin"), source, data)
+                if is_header:
+                    try:
+                        digest, type_id = parse_common_header(data)
+                    except RepairError:
+                        # Some legitimate service/opaque H payloads have no
+                        # standard type field. That is not an extraction error.
+                        report.append(f"  H sample hash {data[:16].hex()}; type unavailable")
+                    else:
+                        report.append(f"  H sample hash {digest.hex()}; type 0x{type_id:X}")
+            except OSError as exc:
+                failure(source, exc)
+
+    if not tocs:
+        report.append("No H/B/F TOCs found.")
+    missing = []
+    if "warframe.x64.exe" not in found:
+        missing.append("Warframe.x64.exe")
+    if "packages.bin" not in found:
+        missing.append("Packages.bin")
+    if found.isdisjoint({"dependancies.bin", "dependencies.bin"}):
+        missing.append("Dependancies.bin/Dependencies.bin")
+    if "languages.bin" not in found:
+        missing.append("Languages.bin")
+    if missing:
+        report.append("Installed metadata not found: " + ", ".join(missing))
+    summary = (f"Exported {exported} metadata files and {samples} cache samples; "
+               f"scanned {len(tocs)} TOCs; {errors} errors")
+    if sample_notes:
+        summary += f"; {sample_notes} sample decode observations"
+    report.append(summary)
     (output / "report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    print(f"[Metadata] {summary}.")
+    print(f"[Metadata] Report: {output / 'report.txt'}")
     return 1 if errors or not exported else 0
 
 def _packages_u32(data: bytes, offset: int, what: str) -> int:

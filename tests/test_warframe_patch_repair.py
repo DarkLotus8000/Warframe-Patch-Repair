@@ -366,10 +366,9 @@ class ResearchMetadataTests(unittest.TestCase):
             (root / "index.txt").write_bytes(b"index")
             (cache / "H.Cache.bin").write_bytes(b"meta")
             (cache / "B.Cache.Windows_en.bin").write_bytes(b"english")
-            (cache / "B.Cache.NewFamily.bin").write_bytes(b"new")
             self.write_cache(cache, "H.Misc", [
                 ("Packages.bin", packages), ("Dependancies.bin", b"dependencies"),
-                ("Unrelated.bin", b"ignore"), ("Packages.bin", packages),
+                ("index.txt", b"ignore"), ("Packages.bin", packages),
             ])
             self.write_cache(cache, "B.Misc", [("Languages.bin", b"body")])
             self.write_cache(cache, "F.Misc", [("Languages.bin", b"stream")])
@@ -377,19 +376,21 @@ class ResearchMetadataTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(repair.dump_research_metadata(cache, output), 0)
             self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
-            self.assertEqual((output / "cache-loose/B.Cache.NewFamily.bin").read_bytes(), b"new")
+            self.assertFalse(any(output.rglob("index.txt")))
+            self.assertFalse(any(output.rglob("H.Cache.bin")))
+            self.assertFalse(any(output.rglob("B.Cache.Windows_en.bin")))
             self.assertEqual((output / "cached/H.Misc/0/Packages.bin").read_bytes(), packages)
             self.assertEqual((output / "cached/H.Misc/3/Packages.bin").read_bytes(), packages)
             self.assertEqual((output / "cached/H.Misc/1/Dependancies.bin").read_bytes(), b"dependencies")
             self.assertEqual((output / "cached/B.Misc/0/Languages.bin").read_bytes(), b"body")
             self.assertEqual((output / "cached/F.Misc/0/Languages.bin").read_bytes(), b"stream")
-            self.assertFalse(any(output.rglob("Unrelated.bin")))
             self.assertEqual((output / "tocs/H.Misc.toc").read_bytes(), (cache / "H.Misc.toc").read_bytes())
             report = (output / "report.txt").read_text(encoding="utf-8")
             self.assertIn("version: 47", report)
             self.assertIn("Seeded candidate: 1 entities", report)
             self.assertIn("SHA-256", report)
-            self.assertNotIn("Not found: B.Cache", report)
+            self.assertNotIn("B.Cache.", report)
+            self.assertNotIn("index.txt", report)
             with self.assertRaises(FileExistsError):
                 repair.dump_research_metadata(root, output)
 
@@ -402,8 +403,9 @@ class ResearchMetadataTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(repair.dump_research_metadata(root, output), 0)
             report = (output / "report.txt").read_text(encoding="utf-8")
-            self.assertIn("Not found: H.Cache.bin", report)
-            self.assertIn("Not found: B.Cache.*.bin manifests", report)
+            self.assertNotIn("H.Cache.bin", report)
+            self.assertNotIn("B.Cache.", report)
+            self.assertNotIn("index.txt", report)
 
     def test_bad_toc_keeps_other_extracted_metadata_and_reports_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -416,6 +418,44 @@ class ResearchMetadataTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(repair.dump_research_metadata(root, output), 1)
             self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
+            self.assertIn("ERROR:", (output / "report.txt").read_text(encoding="utf-8"))
+
+    def test_samples_preserve_raw_data_and_nonstandard_header_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            (root / "Warframe.x64.exe").write_bytes(b"exe")
+            payload = bytes(range(16))
+            # Directory record followed by two ordinary H entries.
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(-1, 0, 0, 0, 0, 0, b"Lotus")
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 1, b"A")
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 1, b"B")
+            (cache / "H.Sample.toc").write_bytes(toc)
+            (cache / "H.Sample.cache").write_bytes(payload * 2)
+            output = root / "research"
+            with redirect_stdout(io.StringIO()) as console:
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            self.assertEqual((output / "samples/H.Sample/stored.raw").read_bytes(), payload)
+            self.assertEqual(len(list((output / "samples").rglob("*.raw"))), 1)
+            self.assertIn("type unavailable", (output / "report.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("type unavailable", console.getvalue())
+
+    def test_failed_metadata_decode_retains_raw_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            raw = b"\x01ABC"
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, len(raw), 16, 0, 0, b"Packages.bin")
+            (cache / "H.Misc.toc").write_bytes(toc)
+            (cache / "H.Misc.cache").write_bytes(raw)
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 1)
+            self.assertEqual((output / "cached/H.Misc/0/Packages.bin.raw").read_bytes(), raw)
             self.assertIn("ERROR:", (output / "report.txt").read_text(encoding="utf-8"))
 
     def test_extract_metadata_cli_without_base(self):
@@ -1534,6 +1574,20 @@ class ShccOodleTests(unittest.TestCase):
 
             self.assertEqual(repair.decompress_cache_entry(entry, RejectOodle()), payload)
 
+    def test_cache_windows_invalid_later_frame_does_not_restart_entry(self) -> None:
+        payload = b"ABCD"
+        frame = (0x80000000 | (len(payload) << 2)).to_bytes(4, "big")
+        frame += ((len(payload) << 5) | 1).to_bytes(4, "big") + payload
+        raw = frame + b"bad"
+        entry = repair.CacheEntry(Path("unused"), "/Asset", 0, len(raw), 8)
+        with self.assertRaisesRegex(repair.RepairError, "subsequent"):
+            repair._decode_cache_entry(entry, raw, object())
+
+    def test_cache_windows_negative_direct_entry_is_rejected(self) -> None:
+        entry = repair.CacheEntry(Path("unused"), "/Asset", 0, -1, 1)
+        with self.assertRaisesRegex(repair.RepairError, "Negative"):
+            repair.read_cache_entry_raw(entry)
+
 class FilesystemDiagnosticTests(unittest.TestCase):
     def test_local_path_rejects_windows_escape_and_normalized_segments(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1575,6 +1629,13 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                     )
                     with self.assertRaisesRegex(repair.RepairError, message):
                         list(repair.iter_toc_entries(toc_path))
+
+    def test_deleted_toc_entry_does_not_require_valid_parent_or_lengths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            toc = Path(temp) / "H.Test.toc"
+            toc.write_bytes(struct.pack("<II", repair.TOC_MAGIC, 20) +
+                            repair.TOC_ENTRY.pack(0, 0, -1, -1, 0, 999, b"Deleted"))
+            self.assertEqual(list(repair.iter_toc_entries(toc)), [])
 
     def test_read_cache_entry_raw_rejects_out_of_bounds_ranges_before_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

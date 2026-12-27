@@ -45,24 +45,29 @@ py warframe_patch_repair.py "D:\Warframe\Live" --extract-metadata "U45-target-me
 ```
 
 The command accepts an installation root or its Cache.Windows directory. It collects
-available root metadata from loose files and H/B/F TOCs/cache payloads:
+the executable, optional loose build label, Packages.bin, Dependancies.bin (or
+Dependencies.bin), and Languages.bin when available in loose files or H/B/F archives.
+The output directory must not exist.
 
-- Warframe.x64.exe, Packages.bin, Dependancies.bin or Dependencies.bin, Languages.bin
-- H.Cache.bin, all discovered B.Cache.*.bin families and index.txt, if present
+- `loose/`, `cache-loose/`, `cached/<archive>/<entry-index>/`: original loose files
+  and decompressed installed metadata entries; separate cache components and duplicate
+  entries remain separate. If decoding fails, the original stored bytes are retained
+  as `.raw` when readable.
+- `tocs/`: TOCs containing matching metadata entries.
+- `samples/`: up to one small stored and one small compressed ordinary asset per
+  archive (64 KiB maximum per stored or decoded entry), with original bytes and
+  decoded data when different. H samples also provide hash/type observations where
+  the CommonHeader layout permits. The scanner reads only these selected payloads.
+- `report.txt`: source archive/path/offset, sizes, SHA-256, scanned TOC counts,
+  Packages diagnostics, missing installed metadata and actual errors.
 
-The output directory must not exist. Loose files, loose Cache.Windows files and
-decompressed cache entries are kept separately in `loose/`, `cache-loose/` and
-`cached/<archive>/<entry-index>/`. Matching TOCs are copied to `tocs/`.
-`report.txt` records source paths, SHA-256 hashes, missing files, errors and
-Packages.bin version/seeded-table diagnostics. H/B/F components and duplicate
-entries are preserved independently rather than merged or treated as complete
-CDN containers. Full backing cache archives are not copied.
-
-CDN metadata is not guaranteed to be present in an installed Steam base.
-Missing H.Cache.bin, B.Cache manifests or index.txt must be obtained from a
-matching NCT capture or other verified target metadata, not reconstructed by
-renaming installed TOCs. Missing optional files do not fail extraction; read or
-parse errors and an entirely empty metadata export return non-zero.
+H.Cache.bin, B.Cache.*.bin and index.txt are update/CDN metadata, not expected
+installed cache entries. Obtain them separately from an NCT capture of the
+matching build. Their absence is not checked or reported in this mode.
+Missing installed metadata and sample-only decode observations are recorded in
+the report without per-file console noise. Actual TOC/read/metadata-decode
+errors or an entirely empty metadata export return non-zero. No full cache
+archives are copied.
 
 For just the root Packages.bin H-cache entry, `--extract-packages <output.bin>`
 remains available. The padding calculation follows

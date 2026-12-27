@@ -707,7 +707,9 @@ Conceptually this includes:
 
 `timestamp == 0` is skipped as a deleted/duplicate style TOC entry, matching the behavior the
 repair work derived from LotusLib references. Live file entries must also have non-negative cache
-offsets, compressed lengths and decompressed lengths. This validation happens before any cache
+offsets, compressed lengths and decompressed lengths. Deleted non-directory
+records are skipped before validating live-file metadata; directory records
+are still processed regardless of timestamp. This validation happens before any cache
 payload read so a malformed signed length such as `-1` cannot accidentally turn into an
 unbounded `read(-1)` of the remaining archive.
 
@@ -748,7 +750,9 @@ A critical observed rule is:
 
 Without this distinction valid cache entries can fail decompression. Compressed blocks that are
 neither raw/stored nor the tested Oodle form now fail closed as unsupported instead of being
-guessed as another codec.
+guessed as another codec. The unframed single-block fallback is only attempted
+at offset zero, not after a valid frame has been consumed. Block output must
+match its advertised size and fit within the TOC entry's remaining output.
 
 ### Legacy LZ/LZF note
 
@@ -2030,10 +2034,13 @@ If any of these fail, fix/document the manifest parser before trusting candidate
 Read the real version field. Use
 `py warframe_patch_repair.py <installation> --extract-metadata <new-output-dir>`
 on the original base and updated target separately. This collects available
-loose metadata and root H/B/F cache entries, matching TOCs and a provenance
-report without contacting the CDN. Installed cache components are kept
-separate and must not be confused with original CDN objects. H.Cache.bin,
-B.Cache manifests and index.txt may be absent from an installed base.
+loose metadata and root H/B/F cache entries, matching TOCs, bounded raw/decoded
+samples and a provenance report without contacting the CDN. Cache components
+are kept separate. The scanner skips CDN-only H.Cache.bin, B.Cache manifests
+and index.txt; obtain these from a matching NCT capture. A missing optional
+installed file or a nonstandard CommonHeader sample is not a scan error.
+Unreadable TOCs or matching metadata are recorded in the report, and readable
+stored metadata is retained if decoding fails.
 The narrower `--extract-packages <output.bin>` mode extracts the complete
 root Packages H-cache entry. Both modes report its SHA-256 and version
 and attempt the seeded v46-style directory-table diagnostic even for newer versions. The normal
