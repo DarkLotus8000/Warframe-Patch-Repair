@@ -70,8 +70,11 @@ verified match or a missing family. Identical payloads are inspected once
 while their source files remain preserved. A verified decoded H.Cache can be
 reframed as an uncompressed SHCC object in `reframed/`. This preserves the
 existing payload and embedded hash; compression, CRC32C and container size
-can differ without changing that hash. The research output is not installed
-into an OpenWF patch automatically. B.Cache payloads are retained without
+can differ without changing that hash. Existing compressed H.Cache objects
+are also reframed; an already uncompressed object needs no duplicate wrapper.
+A complete verified manifest in a non-H cache component is inspected too.
+The research output is not installed into an OpenWF patch automatically.
+B.Cache payloads are retained without
 duplicating large files into new wrappers. Unknown formats remain available
 as extracted bytes. Do not fabricate missing CDN manifests from TOCs:
 TOCs alone do not prove section membership, CDN object sizes, stripped assets

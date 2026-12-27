@@ -1976,8 +1976,16 @@ def _decode_chunk(
     data: bytes | bytearray,
     offset: int,
     oodle: Oodle,
+    *,
+    footer_offset: int | None = None,
+    single_header: bool = False,
 ) -> tuple[bytes | bytearray, int]:
     chunk_type, decompressed_size, compressed_size, start, end = _chunk_header(data, offset)
+    if footer_offset is not None:
+        if end > footer_offset:
+            raise RepairError("SHCC header chunk overlaps the footer.")
+        if single_header and end != footer_offset:
+            raise RepairError("Manifest is not a single-header SHCC object.")
     payload = data[start:end]
 
     if chunk_type == 0:
@@ -2046,14 +2054,11 @@ def shcc_header_and_hash(
                 f"SHCC CRC32C mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}."
             )
 
-    if verify_container_crc:
-        _, _, _, _, chunk_end = _chunk_header(data, 8)
-        footer_offset = len(data) - 5
-        if chunk_end > footer_offset:
-            raise RepairError("SHCC header chunk overlaps the footer.")
-        if single_header and chunk_end != footer_offset:
-            raise RepairError("Manifest is not a single-header SHCC object.")
-    header, _next_offset = _decode_chunk(data, 8, oodle)
+    header, _next_offset = _decode_chunk(
+        data, 8, oodle,
+        footer_offset=len(data) - 5 if verify_container_crc else None,
+        single_header=single_header,
+    )
     if len(header) < 16:
         raise RepairError("SHCC header chunk is too short.")
     return header, header[:16]
@@ -3769,9 +3774,9 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                         report.append("  Same verified H.Cache payload already indexed.")
                         return
                     h_indexes[digest] = index
-                    if not wrapped:
-                        # Reframe H.Cache only; large B.Cache headers are already
-                        # available for analysis without duplicating them.
+                    if not wrapped or data[8] != 0:
+                        # Reframe decoded or compressed H.Cache once. A direct
+                        # type-0 object is already the uncompressed representation.
                         wrapper = _wrap_research_manifest(header)
                         save((Path("reframed") / relative).with_suffix(".bin.shcc"), source, wrapper)
                         report.append(f"  Uncompressed SHCC: {len(wrapper):,} bytes; "
@@ -3793,7 +3798,13 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         exported += 1
         name = relative.name.casefold()
         found.add(name)
-        if packages_header and (name == "packages.bin" or _is_research_manifest(name)):
+        # A manifest can be retained as a complete object or header in a
+        # component other than H. Only inspect those non-H candidates when
+        # the container or independent header hash provides evidence.
+        manifest = _is_research_manifest(name)
+        if ((packages_header and (name == "packages.bin" or manifest))
+                or (manifest and (data.startswith(SHCC_PREAMBLE)
+                                  or _manifest_header_self_hash(data)))):
             identity = (name, digest)
             if identity in inspected_payloads:
                 report.append("  Identical payload already inspected.")

@@ -476,6 +476,31 @@ class ResearchMetadataTests(unittest.TestCase):
                          repair.shcc_header_and_hash(uncompressed, object()))
         self.assertEqual(repair._decode_h_cache_object(compressed, FakeOodle(), progress_name="test"),
                          repair._decode_h_cache_object(uncompressed, object(), progress_name="test"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "Cache.Windows").mkdir()
+            (root / "H.Cache.bin").write_bytes(compressed)
+            output = root / "research"
+            with patch.object(repair, "Oodle", return_value=FakeOodle()), redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            self.assertEqual((output / "reframed/loose/H.Cache.bin.shcc").read_bytes(),
+                             uncompressed)
+
+    def test_valid_manifest_in_non_h_cache_is_inspected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            b_header = self.self_hashed(struct.pack("<IIII", 14, 0, 0, 0))
+            name = b"/B.Cache.Dx12.bin"
+            h_header = self.self_hashed(struct.pack("<III", 13, 1, len(name)) + name +
+                                        b_header[:16] + bytes(4))
+            self.write_cache(cache, "H.Misc", [("H.Cache.bin", h_header)])
+            self.write_cache(cache, "B.Misc", [("B.Cache.Dx12.bin", b_header)])
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            self.assertIn("verified B.Cache coverage 1/1", (output / "report.txt").read_text(encoding="utf-8"))
 
     def test_h_cache_rejects_unhashed_extra_chunk(self):
         header = self.self_hashed(struct.pack("<I", 13) + bytes(4))
