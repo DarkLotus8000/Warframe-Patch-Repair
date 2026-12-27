@@ -1178,13 +1178,15 @@ semantics are established.
   `info & 0x1FFFFFFF` for actual CDN candidates. Reuse final preflight results.
   Verified stripped exports may be copied from the preflight buffer; a planning
   call without a result consumer remains read-only. Free rejected buffers before
-  downloading replacements. No persistent verification cache based on timestamps.
+  downloading replacements or retrying failed verification. No persistent
+  verification cache based on timestamps.
 - CDN: `https://content.warframe.com/`. PyCURL/libcurl, up to 3 attempts,
   30-second connection timeout, low-speed limit 1 B/s for 30 seconds, up to
   5 redirects, normal TLS verification. Retry HTTP 408/425/429/500/502/503/504
   and failed body verification within the same budget. Never trust 200 alone.
 - Reuse one thread-local easy handle per worker; resetting it preserves libcurl
-  connection/DNS/session caches. Default 2 workers (observed aggressive PC updater
+  connection/DNS/session caches. Reset after each transfer to release callback
+  references to response buffers. Default 2 workers (observed aggressive PC updater
   pool); `-w 1` sequential, up to 16. At most 2× worker count pending futures.
   Independent workers may each hold one response plus decode buffers.
 - Oodle DLL initialization is synchronized; decompression serialized by default.

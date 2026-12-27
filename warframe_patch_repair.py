@@ -1225,8 +1225,9 @@ class _WarframeTypeExtractor:
     def extension_rows(self) -> tuple[TypePatternRow, ...]:
         rows: list[TypePatternRow] = []
         signature = re.compile(rb"\x48\x8d\x05(....)\xc3", re.S)
-        progress = DownloadProgress("extension rules", self.text_hi - self.text_lo,
-                                    label="Analyzing PE", show_after=0.15)
+        progress = DownloadProgress(
+            "extension rules", self.text_hi - self.text_lo, label="Analyzing PE", show_after=0.15
+        )
         last = self.text_lo
         try:
             for match in signature.finditer(self.img, self.text_lo, self.text_hi):
@@ -1314,8 +1315,10 @@ class _WarframeTypeExtractor:
         except StopIteration as exc:
             raise RepairError("Warframe executable is missing .pdata.") from exc
         data = memoryview(self.img)[pdata.VirtualAddress:pdata.VirtualAddress + pdata.Misc_VirtualSize]
-        starts = sorted(start for start, _, _ in struct.iter_unpack("<III", data[:len(data) // 12 * 12])
-                        if start)
+        starts = sorted(
+            start for start, _, _ in struct.iter_unpack("<III", data[:len(data) // 12 * 12])
+            if start
+        )
         if not starts:
             raise RepairError("Warframe executable has no usable .pdata function entries.")
         return starts
@@ -1388,8 +1391,9 @@ class _WarframeTypeExtractor:
         # The reference find_types.py used NumPy to vectorize this scan. A regex byte scan
         # keeps the repair package to pefile + capstone only while finding the same
         # direct E8 call sites.
-        progress = DownloadProgress("native type registrations", self.text_hi - self.text_lo,
-                                    label="Analyzing PE", show_after=0.15)
+        progress = DownloadProgress(
+            "native type registrations", self.text_hi - self.text_lo, label="Analyzing PE", show_after=0.15
+        )
         last = self.text_lo
         try:
             for match in re.compile(rb"\xE8").finditer(self.img, self.text_lo, self.text_hi):
@@ -1519,8 +1523,11 @@ def _read_type_cache(path: Path, key: str) -> ExeTypeTables:
         raise ValueError("Invalid cached extension rules.")
     if not all(isinstance(path, str) and valid_type(type_id) for path, type_id in native.items()):
         raise ValueError("Invalid cached native types.")
-    return ExeTypeTables(tuple(TypePatternRow(type_id, tuple(patterns), note)
-                               for type_id, patterns, note in rows), native)
+    extension_rows = tuple(
+        TypePatternRow(type_id, tuple(patterns), note)
+        for type_id, patterns, note in rows
+    )
+    return ExeTypeTables(extension_rows, native)
 
 def cached_exe_type_tables(exe_path: Path, cache_dir: Path) -> tuple[ExeTypeTables, bool]:
     """Reuse complete PE analysis across runs only for the same content and parser."""
@@ -1546,16 +1553,20 @@ def cached_exe_type_tables(exe_path: Path, cache_dir: Path) -> tuple[ExeTypeTabl
     temporary = None
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir,
-                                         delete=False, suffix=".tmp") as output:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cache_dir, delete=False, suffix=".tmp"
+        ) as output:
             temporary = Path(output.name)
             json.dump({
                 "key": key,
-                "extension_rows": [[row.type_id, row.patterns, row.note]
-                                   for row in tables.extension_rows],
+                "extension_rows": [
+                    [row.type_id, row.patterns, row.note]
+                    for row in tables.extension_rows
+                ],
                 "native_types": tables.native_types,
             }, output, separators=(",", ":"), ensure_ascii=True)
         os.replace(temporary, path)
+        temporary = None
     except OSError:
         # Optional cache storage must never stop an otherwise valid repair.
         pass
@@ -1659,21 +1670,21 @@ class TypeResolver:
         the same.  Accept that normalization only when every executable mapping
         with that terminal name agrees on one CDN type ID.
         """
-        grouped: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        grouped: dict[str, tuple[int, str] | None] = {}
         for canonical_path, type_id in tables.native_types.items():
             basename = canonical_path.rsplit("/", 1)[-1].casefold()
-            if basename:
-                grouped[basename].append((type_id, canonical_path))
-
-        result: dict[str, tuple[int, str]] = {}
-        for basename, rows in grouped.items():
-            type_ids = {type_id for type_id, _path in rows}
-            if len(type_ids) != 1:
+            if not basename:
                 continue
-            type_id = next(iter(type_ids))
-            canonical = sorted(path for _candidate, path in rows)[0]
-            result[basename] = (type_id, canonical)
-        return result
+            if basename not in grouped:
+                grouped[basename] = (type_id, canonical_path)
+                continue
+            previous = grouped[basename]
+            if previous is not None:
+                if previous[0] != type_id:
+                    grouped[basename] = None
+                elif canonical_path < previous[1]:
+                    grouped[basename] = (type_id, canonical_path)
+        return {name: row for name, row in grouped.items() if row is not None}
 
     def _native_type(
         self,
@@ -2926,7 +2937,6 @@ def _curl_download_bytes(
     _check_cancelled()
     pycurl = _require_pycurl()
     curl = _curl_for_thread()
-    curl.reset()
 
     body = bytearray()
     response_status: int | None = None
@@ -2995,38 +3005,41 @@ def _curl_download_bytes(
             progress.update(len(chunk))
         return len(chunk)
 
-    curl.setopt(pycurl.URL, url)
-    curl.setopt(pycurl.HTTPGET, 1)
-    curl.setopt(pycurl.USERAGENT, USER_AGENT)
-    curl.setopt(pycurl.HTTPHEADER, ["Accept: */*"])
-    curl.setopt(pycurl.FOLLOWLOCATION, 1)
-    curl.setopt(pycurl.MAXREDIRS, HTTP_MAX_REDIRECTS)
-    curl.setopt(pycurl.CONNECTTIMEOUT, HTTP_TIMEOUT)
-    curl.setopt(pycurl.LOW_SPEED_LIMIT, 1)
-    curl.setopt(pycurl.LOW_SPEED_TIME, HTTP_TIMEOUT)
-    curl.setopt(pycurl.NOSIGNAL, 1)
-    curl.setopt(pycurl.SSL_VERIFYPEER, 1)
-    curl.setopt(pycurl.SSL_VERIFYHOST, 2)
-    curl.setopt(pycurl.HEADERFUNCTION, header_callback)
-    curl.setopt(pycurl.WRITEFUNCTION, write_callback)
-    event = getattr(_WORKER_CONTEXT, "cancel_event", None)
-    if event is not None:
-        curl.setopt(pycurl.NOPROGRESS, 0)
-        curl.setopt(
-            pycurl.XFERINFOFUNCTION,
-            lambda _download_total, _download_now, _upload_total, _upload_now: int(
-                event.is_set()
-            ),
-        )
-
     try:
+        curl.setopt(pycurl.URL, url)
+        curl.setopt(pycurl.HTTPGET, 1)
+        curl.setopt(pycurl.USERAGENT, USER_AGENT)
+        curl.setopt(pycurl.HTTPHEADER, ["Accept: */*"])
+        curl.setopt(pycurl.FOLLOWLOCATION, 1)
+        curl.setopt(pycurl.MAXREDIRS, HTTP_MAX_REDIRECTS)
+        curl.setopt(pycurl.CONNECTTIMEOUT, HTTP_TIMEOUT)
+        curl.setopt(pycurl.LOW_SPEED_LIMIT, 1)
+        curl.setopt(pycurl.LOW_SPEED_TIME, HTTP_TIMEOUT)
+        curl.setopt(pycurl.NOSIGNAL, 1)
+        curl.setopt(pycurl.SSL_VERIFYPEER, 1)
+        curl.setopt(pycurl.SSL_VERIFYHOST, 2)
+        curl.setopt(pycurl.HEADERFUNCTION, header_callback)
+        curl.setopt(pycurl.WRITEFUNCTION, write_callback)
+        event = getattr(_WORKER_CONTEXT, "cancel_event", None)
+        if event is not None:
+            curl.setopt(pycurl.NOPROGRESS, 0)
+            curl.setopt(
+                pycurl.XFERINFOFUNCTION,
+                lambda _download_total, _download_now, _upload_total, _upload_now: int(
+                    event.is_set()
+                ),
+            )
         curl.perform()
+        status = int(curl.getinfo(pycurl.RESPONSE_CODE) or response_status or 0)
     except pycurl.error as exc:
         _check_cancelled()
         if callback_error is not None:
             raise callback_error from exc
         raise OSError(f"libcurl: {_curl_error_text(exc)}") from exc
     finally:
+        # Release transfer callbacks and their response buffers immediately.
+        # curl_easy_reset retains the reusable connection/DNS/session caches.
+        curl.reset()
         if overall_progress is not None:
             overall_progress.update(0, force=True)
         elif progress is not None:
@@ -3037,7 +3050,6 @@ def _curl_download_bytes(
     if callback_error is not None:
         raise callback_error
 
-    status = int(curl.getinfo(pycurl.RESPONSE_CODE) or response_status or 0)
     if status == 200 and expected_size is not None and len(body) != expected_size:
         raise OSError(
             f"incomplete response: expected {expected_size} bytes, received {len(body)}"
@@ -3086,6 +3098,7 @@ def download_asset(
                     if overall_progress is not None:
                         overall_progress.rollback_attempt()
                     last_error = f"verification failed: {_single_line_console_text(exc)}"
+                    del body
                 else:
                     size_mismatch = (
                         expected_size is not None and len(body) != expected_size
@@ -3239,6 +3252,7 @@ def atomic_write(
             if temporary is not None:
                 try:
                     temporary.unlink(missing_ok=True)
+                    temporary = None
                 except OSError:
                     pass
             if not _is_disk_full_error(exc):
@@ -3571,18 +3585,20 @@ def crc32c(
     try:
         if _native_crc32c_available():
             checksum = _google_crc32c.Checksum()
+            source = data if isinstance(data, bytes) else memoryview(data)
             for start in range(0, limit, 1024 * 1024):
                 stop = min(limit, start + 1024 * 1024)
-                checksum.update(bytes(memoryview(data)[start:stop]))
+                checksum.update(bytes(source[start:stop]))
                 if progress is not None:
                     progress.update(stop - start)
             return int.from_bytes(checksum.digest(), "big")
 
         crc = 0xFFFFFFFF
+        table = CRC32C_TABLE
         for start in range(0, limit, 1024 * 1024):
             stop = min(limit, start + 1024 * 1024)
             for byte in data[start:stop]:
-                crc = CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+                crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
             if progress is not None:
                 progress.update(stop - start)
         return (~crc) & 0xFFFFFFFF
@@ -4780,15 +4796,20 @@ def _load_packages_parent_index(
             try:
                 data = path.read_bytes()
                 progress.finish()
-                header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
+                try:
+                    header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
+                finally:
+                    del data
                 expected_hash = match.group("hash")
                 actual_hash = b64m_encode(digest)
                 if actual_hash != expected_hash:
                     errors.append(
                         f"{path.name}: SHCC hash mismatch (expected {expected_hash}, got {actual_hash})"
                     )
+                    del header
                     continue
                 integrity_valid.append((path, int(match.group("type"), 16), header))
+                del header
                 if len(integrity_valid) == 2:
                     # Two integrity-valid candidates already prove ambiguity.
                     break
@@ -4814,7 +4835,7 @@ def _load_packages_parent_index(
         raise RepairError(f"Could not validate any captured Packages.bin object: {detail}")
 
     path, type_id, header = integrity_valid[0]
-    del integrity_valid, data
+    del integrity_valid
     try:
         index = _read_packages_parent_index(header)
     except UnsupportedPackagesVersionError:
@@ -4833,17 +4854,16 @@ def _packages_parent_chain(
     max_depth: int = 128,
 ) -> list[str]:
     chain: list[str] = []
+    parent = parents.get(logical_path)
+    if not parent or parent == logical_path or max_depth <= 0:
+        return chain
     seen = {logical_path}
-    current = logical_path
-
     for _ in range(max_depth):
-        parent = parents.get(current, "")
-        if not parent or parent in seen:
-            break
         chain.append(parent)
         seen.add(parent)
-        current = parent
-
+        parent = parents.get(parent)
+        if not parent or parent in seen:
+            break
     return chain
 
 def _read_manifest_header(path: Path, expected_hash: str, oodle: Oodle) -> bytes:
@@ -4908,13 +4928,13 @@ def collect_manifest_assets(
                 continue
 
         section_counts: Counter[str] = Counter()
-        parsed_assets: list[ManifestAsset] = []
+        first_asset = len(assets)
         progress = ActivityProgress("Parsing manifest")
         try:
             manifest_version = _manifest_header_version(header)
             for section, asset_path, manifest_hash, info in parse_manifest_header(header):
                 section_counts[section] += 1
-                parsed_assets.append(
+                assets.append(
                     ManifestAsset(
                         namespace=namespace,
                         section=section,
@@ -4923,7 +4943,7 @@ def collect_manifest_assets(
                         info=info,
                     )
                 )
-                count = len(parsed_assets)
+                count = len(assets) - first_asset
                 if count == 1 or count % 512 == 0:
                     progress.update(
                         count,
@@ -4936,13 +4956,14 @@ def collect_manifest_assets(
             progress.finish()
             raise
         except RepairError as exc:
-            # Clear the transient row before emitting a permanent error line.
+            del assets[first_asset:]
             progress.finish()
             print_error(f"Could not parse cache manifest: {exc}")
             failures += 1
             continue
         finally:
             progress.finish()
+            del header
 
         print(
             f"[Manifest] v{manifest_version} | Sections: "
@@ -4951,8 +4972,6 @@ def collect_manifest_assets(
                 for section in MANIFEST_SECTION_NAMES
             )
         )
-        assets.extend(parsed_assets)
-
     return assets, failures
 
 def _dedupe_manifest_assets(assets: list[ManifestAsset]) -> tuple[list[ManifestAsset], int]:
@@ -5869,6 +5888,7 @@ def run(
             base_cache,
             len(all_manifest_keys),
         )
+        del all_manifest_keys
 
         (
             repair_assets,
@@ -5921,7 +5941,7 @@ def run(
                 "Some target assets could not be classified from the original base. "
                 "They will not be guessed/downloaded."
             )
-        del base_cache, all_manifest_keys
+        del base_cache
     else:
         changed_new_candidates = 0
         proactive_fontcache = []

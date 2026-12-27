@@ -968,6 +968,21 @@ class TypeCacheTests(unittest.TestCase):
             with patch.object(repair, "extract_type_tables_from_exe", return_value=tables):
                 self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
 
+    def test_parent_chain_missing_cycles_and_depth(self):
+        parents = {"a": "b", "b": "c", "c": "a", "self": "self"}
+        self.assertEqual(repair._packages_parent_chain("missing", parents), [])
+        self.assertEqual(repair._packages_parent_chain("self", parents), [])
+        self.assertEqual(repair._packages_parent_chain("a", parents), ["b", "c"])
+        self.assertEqual(repair._packages_parent_chain("a", parents, max_depth=1), ["b"])
+        self.assertEqual(repair._packages_parent_chain("a", parents, max_depth=0), [])
+
+    def test_native_basename_consensus_keeps_conflicts_ambiguous(self):
+        tables = repair.ExeTypeTables((), {
+            "/Z/Foo": 1, "/A/foo": 1, "/B/Bar": 2, "/C/bar": 3, "/D/BAR": 2,
+        })
+        self.assertEqual(repair.TypeResolver._build_unique_native_basename_map(tables),
+                         {"foo": (1, "/A/foo")})
+
     def test_getter_cache_is_per_executable_and_platform(self):
         extractor = repair._WarframeTypeExtractor.__new__(repair._WarframeTypeExtractor)
         extractor._getter_results = {}
@@ -2597,6 +2612,22 @@ class DownloadPlanningTests(unittest.TestCase):
         for options in fake_curl.handles[0].history:
             self.assertNotIn("Connection: close", options[fake_curl.HTTPHEADER])
 
+    def test_libcurl_releases_callbacks_after_success_and_error(self):
+        fake_curl = FakePycurl([
+            {"status": 200, "content_length": 3, "chunks": [b"one"]},
+            {"status": 200, "content_length": 8, "chunks": [b"too much"]},
+        ])
+        with patch.object(repair, "_pycurl", fake_curl), patch.object(
+            repair, "_CURL_LOCAL", threading.local()
+        ), redirect_stdout(io.StringIO()):
+            body, status = repair._curl_download_bytes("https://example.invalid/one", "one")
+            self.assertEqual((body, status), (b"one", 200))
+            self.assertEqual(fake_curl.handles[0].options, {})
+            with self.assertRaises(OSError):
+                repair._curl_download_bytes("https://example.invalid/two", "two", max_bytes=4)
+            self.assertEqual(fake_curl.handles[0].options, {})
+            self.assertEqual(fake_curl.created, 1)
+
     def test_libcurl_redirect_body_does_not_pollute_final_download_or_progress(self) -> None:
         fake_curl = FakePycurl([[
             {"status": 302, "reason": "Found", "content_length": 8, "chunks": [b"redirect"]},
@@ -2666,6 +2697,12 @@ class DownloadPlanningTests(unittest.TestCase):
     def test_crc32c_known_vector_python_fallback(self) -> None:
         with patch.object(repair, "_google_crc32c", None):
             self.assertEqual(repair.crc32c(b"123456789"), 0xE3069283)
+
+    def test_crc32c_prefix_matches_for_mutable_and_immutable_inputs(self):
+        with patch.object(repair, "_google_crc32c", None):
+            for data in (b"123456789ignored", bytearray(b"123456789ignored")):
+                self.assertEqual(repair.crc32c(data, end=9), 0xE3069283)
+                self.assertEqual(repair.crc32c(data, end=0), 0)
 
     def test_crc32c_uses_native_google_backend_when_available(self) -> None:
         chunks: list[bytes] = []
