@@ -104,6 +104,12 @@ A changed executable, parser or dependency causes fresh analysis. Missing,
 invalid or unwritable cache files are non-fatal. The default does not create
 a persistent cache or hash the executable an extra time.
 
+On a CPU with 12 logical cores, `-w 12 --parallel-oodle` permits up to 12
+independent CDN workers to overlap native decompression. It does not parallelize
+the disk-ordered base scan or a single Oodle stream. Each active download may
+retain its response and decode buffers, so benchmark against the default
+worker count on the actual disk and network before using it routinely.
+
 ```text
 py warframe_patch_repair.py "D:\Patch" "D:\Steam-Base" --type-cache "D:\WFPR-TypeCache"
 ```
@@ -124,6 +130,7 @@ py warframe_patch_repair.py "D:\Patch" "D:\Steam-Base" --type-cache "D:\WFPR-Typ
 | `-o`, `--stripped-output <path>` | With `--only-stripped`, use this exact new output directory. |
 | `--base-fingerprint <SHA256>` | Optional previously verified original-base H.TOC fingerprint. Mismatch aborts before patch modifications. |
 | `--type-cache <directory>` | Optional content-addressed PE type-analysis cache for repeated runs. |
+| `--parallel-oodle` | Experimental independent native Oodle calls in CDN worker threads; serialized by default. |
 | `-w <N>`, `--download-workers <N>` | Parallel manifest CDN asset downloads. Defaults to **2**; use `1` for sequential downloading/debugging. Accepted range: 1-16. |
 
 ### Argument rules
@@ -216,7 +223,7 @@ Or run the file directly from `tests`:
 py -B test_warframe_patch_repair.py -v
 ```
 
-The focused suite contains **85 tests** covering H.Cache parsing/self-hash validation, missing-manifest completion including independent DX11/DX12 recovery, captured-H.Cache-only bootstrap, fail-closed/unverified coverage status, end-to-end non-destructive stripped-manifest staging, bounded captured/official H.Cache inputs, fail-fast run/base/OpenWF-log validation, latest-session OpenWF 404 scoping, B.Cache-over-H.Cache content-root precedence, Packages compatibility boundaries, manifest v14, real U44 language-manifest structure and 29-bit CDN-size metadata, `_de`/`_xx` namespace ownership, VO-style language-manifest ownership, cross-language same-path type resolution with ambiguity rejection, DX11/DX12 type-evidence isolation and base-package namespace mapping, strict manifest filename grammar and duplicate-family rejection, direct and outer-`0x43` SHCC CRC/hash validation, Oodle trailing-payload rejection, raw framed Cache.Windows blocks and intentional fail-closed rejection of valid legacy LZF, manifest CDN planning/global progress retry accounting, pinned-bottom aggregate progress with path-ordered finished-asset rows, cooperative Ctrl+C cancellation of queued/running workers, consolidated disk-wait messages, optional base-TOC fingerprint verification, preflight-result reuse, shared manifest type-fallback resolution, configurable two-worker concurrency/sequential fallback with deterministic output ordering and the `-w` alias, libcurl connection-handle reuse, redirect-body isolation and transient-HTTP retry behavior, transient-line cursor restoration after stale-tail erasure, native/google CRC32C selection with Python fallback, atomic-write/disk-full retry safety, Windows-safe generated CDN path rejection, malformed Cache.Windows TOC numeric-field rejection, cache-entry backing-file bounds rejection, optional EXE-extractor failure normalization, and filesystem-enumeration diagnostics.
+The focused suite contains **121 tests** covering H.Cache parsing/self-hash validation, missing-manifest completion including independent DX11/DX12 recovery, captured-H.Cache-only bootstrap, fail-closed/unverified coverage status, end-to-end non-destructive stripped-manifest staging, bounded captured/official H.Cache inputs, fail-fast run/base/OpenWF-log validation, latest-session OpenWF 404 scoping, B.Cache-over-H.Cache content-root precedence, Packages compatibility boundaries, manifest v14, real U44 language-manifest structure and 29-bit CDN-size metadata, `_de`/`_xx` namespace ownership, VO-style language-manifest ownership, cross-language same-path type resolution with ambiguity rejection, DX11/DX12 type-evidence isolation and base-package namespace mapping, strict manifest filename grammar and duplicate-family rejection, direct and outer-`0x43` SHCC CRC/hash validation, Oodle trailing-payload rejection, raw framed Cache.Windows blocks and intentional fail-closed rejection of valid legacy LZF, manifest CDN planning/global progress retry accounting, pinned-bottom aggregate progress with path-ordered finished-asset rows, cooperative Ctrl+C cancellation of queued/running workers, consolidated disk-wait messages, optional base-TOC fingerprint verification, preflight-result reuse, shared manifest type-fallback resolution, configurable two-worker concurrency/sequential fallback with deterministic output ordering and the `-w` alias, libcurl connection-handle reuse, redirect-body isolation and transient-HTTP retry behavior, transient-line cursor restoration after stale-tail erasure, native/google CRC32C selection with Python fallback, atomic-write/disk-full retry safety, Windows-safe generated CDN path rejection, malformed Cache.Windows TOC numeric-field rejection, cache-entry backing-file bounds rejection, optional EXE-extractor failure normalization, and filesystem-enumeration diagnostics.
 
 The `-B` flag prevents the test runs themselves from creating `.pyc`/`__pycache__` files. The test harness also suppresses transient repair-progress output so verbose `unittest` rows remain readable; on Windows it enables console VT processing up front so Python 3.14 can retain its normal colored `ok`/`OK` output without depending on repair progress as a side effect. `.gitignore` still excludes Python cache/test-environment artifacts from Git, while `.gitattributes` keeps source/docs on LF and marks bundled binaries as binary.
 

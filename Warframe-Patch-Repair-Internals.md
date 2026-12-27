@@ -385,7 +385,11 @@ workers, matching the official PC updater's observed aggressive fetch pool. `-w 
 `--download-workers 1` preserves the old sequential transport path, while values up to 16 are
 accepted for controlled experiments. Each worker may hold one complete CDN response in memory
 until verification and atomic saving finish, so increasing the worker count also increases peak
-memory pressure; 2 remains the compatibility-oriented default. The executor queues at
+memory pressure; 2 remains the compatibility-oriented default. Experimental
+`--parallel-oodle` allows independent native calls from existing CDN workers
+after one synchronized DLL initialization; there are no additional thread
+pools. Each call owns its input/output buffers. Base reads remain sequential
+and archive-ordered, and the default still serializes native decodes. The executor queues at
 most twice the configured worker count in pending futures. Completed results are
 retained for deterministic output and final accounting; a slow early download
 does not prevent later workers from being scheduled.
@@ -854,7 +858,8 @@ errors are compatibility findings, not download corruption, and are not retried.
 # 9. Changed / unchanged / new / unknown classification
 
 Base comparison visits matched target paths in backing archive/offset order, reuses
-one open cache stream at a time, and reads all base candidates for a repeated target
+one open cache stream at a time, compares raw 16-byte hashes without a base64
+conversion, and reads all base candidates for a repeated target
 path only once. This favors HDD locality and avoids retaining a separate per-target-hash
 classification cache. A partial namespace TOC scan cannot establish changed/new
 status for a non-matching target; exact readable hash matches still prove unchanged.
@@ -2619,3 +2624,8 @@ one extraction. An optional `--type-cache DIRECTORY` stores completed type table
 under an identity including executable content, script content and dependency
 versions. Failed analyses are not cached. Without the option, there is no
 additional executable hash or persistent cache I/O.
+
+Verified stripped-export objects may be written from the same buffer used during
+download planning, with their final copy result retained for accounting. Planning
+without a result consumer remains read-only. This avoids rereading or retaining
+all source payloads for a second verification pass.

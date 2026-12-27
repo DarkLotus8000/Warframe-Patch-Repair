@@ -1901,10 +1901,12 @@ def bundled_oodle_path() -> Path:
     return Path(__file__).resolve().parent / OODLE_DLL_NAME
 
 class Oodle:
-    def __init__(self):
+    def __init__(self, *, parallel: bool = False):
         self._library = None
         self._path: Path | None = None
-        self._decompress_lock = threading.RLock()
+        self._parallel = parallel
+        self._load_lock = threading.Lock()
+        self._decompress_lock = threading.Lock()
 
     @property
     def path(self) -> Path | None:
@@ -1979,7 +1981,12 @@ class Oodle:
         compressed: bytes | bytearray,
         output_size: int,
     ) -> tuple[bytes, int]:
-        library = self._load()
+        # The DLL is initialized only once. Independent decode calls use
+        # separate source and destination buffers.
+        library = self._library
+        if library is None:
+            with self._load_lock:
+                library = self._load()
         function = library.OodleLZ_Decompress
 
         if not isinstance(compressed, bytes):
@@ -1998,11 +2005,13 @@ class Oodle:
         return destination.raw, result
 
     def decompress(self, compressed: bytes | bytearray, expected_size: int) -> bytes:
-        # CDN transfers may run concurrently, but keep the bundled native Oodle
-        # decoder serialized. Network I/O still overlaps while this avoids
-        # assuming undocumented thread-safety for one shared ctypes handle.
-        with self._decompress_lock:
+        # Independent native calls can overlap in opt-in mode. Keep the
+        # compatibility default serialized until real Windows testing.
+        if self._parallel:
             raw, result = self._decompress_call(compressed, expected_size)
+        else:
+            with self._decompress_lock:
+                raw, result = self._decompress_call(compressed, expected_size)
         if result != expected_size:
             raise RepairError(
                 f"Oodle decompression returned {result} bytes; expected {expected_size}."
@@ -3595,8 +3604,8 @@ class BaseHeaderCache:
         self,
         namespace: str,
         logical_path: str,
-    ) -> tuple[list[tuple[str, int | None, CacheEntry]], bool]:
-        result: list[tuple[str, int | None, CacheEntry]] = []
+    ) -> tuple[list[tuple[bytes, int | None, CacheEntry]], bool]:
+        result: list[tuple[bytes, int | None, CacheEntry]] = []
         had_read_error = False
         for entry in self.entries.get((namespace, logical_path), []):
             try:
@@ -3621,7 +3630,7 @@ class BaseHeaderCache:
                 reason = _single_line_console_text(exc)
                 self.type_hint_errors[(entry.cache_path.name, reason)] += 1
 
-            result.append((b64m_encode(header_hash), type_id, entry))
+            result.append((header_hash, type_id, entry))
         return result, had_read_error
 
     def namespace_has_scan_errors(self, namespace: str) -> bool:
@@ -4787,8 +4796,7 @@ def classify_manifest_against_base(
                 metadata, had_read_error = base_cache.common_header_metadata(*key)
                 incomplete = had_read_error or base_cache.namespace_has_scan_errors(asset.namespace)
                 previous_key = key
-            target_hash = asset.hash_b64
-            exact = [item for item in metadata if item[0] == target_hash]
+            exact = [item for item in metadata if item[0] == asset.manifest_hash]
 
             if exact:
                 unchanged += 1
@@ -4930,6 +4938,7 @@ def _manifest_asset_download_preflight(
     asset: ManifestAsset,
     *,
     content_root: Path,
+    source_content_root: Path | None = None,
     oodle: Oodle,
     resolver: TypeResolver,
     base_type_hint: int | None = None,
@@ -4951,10 +4960,22 @@ def _manifest_asset_download_preflight(
                 try:
                     existing_name = exact_object.path.relative_to(content_root).as_posix()
                 except ValueError:
-                    # A valid source object outside this output tree still has to
-                    # be copied (notably --only-stripped), so let the normal repair
-                    # path perform that write instead of caching a final result.
-                    return False, None
+                    # With a final-results consumer, export the already verified
+                    # bytes now instead of reopening and verifying the source later.
+                    if source_content_root is None:
+                        return False, None
+                    try:
+                        existing_name = exact_object.path.relative_to(source_content_root).as_posix()
+                    except ValueError:
+                        return False, None
+                    try:
+                        destination = local_path(content_root, existing_name)
+                        atomic_write(destination, existing, progress_label="Copying",
+                                     display_name=existing_name)
+                    except (OSError, RepairError) as exc:
+                        return False, ("failed", _single_line_console_text(exc), existing_name, None)
+                    return False, ("copied", f"existing patch object 0x{exact_object.type_id:X}",
+                                   existing_name, None)
                 try:
                     destination = local_path(content_root, existing_name)
                 except RepairError as exc:
@@ -5008,6 +5029,7 @@ def plan_manifest_downloads(
     assets: list[ManifestAsset],
     *,
     content_root: Path,
+    source_content_root: Path | None = None,
     oodle: Oodle,
     resolver: TypeResolver,
     base_type_hints: dict[tuple[str, str], int],
@@ -5027,6 +5049,7 @@ def plan_manifest_downloads(
             needs_download, cached_result = _manifest_asset_download_preflight(
                 asset,
                 content_root=content_root,
+                source_content_root=source_content_root if cached_results is not None else None,
                 oodle=oodle,
                 resolver=resolver,
                 base_type_hint=base_type_hints.get(
@@ -5372,6 +5395,7 @@ def run(
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     expected_base_fingerprint: str | None = None,
     type_cache: Path | None = None,
+    parallel_oodle: bool = False,
 ) -> int:
     if expected_base_fingerprint is not None:
         if patch_types_only or base_root is None:
@@ -5443,7 +5467,7 @@ def run(
             pass
     content_root = resolve_content_root(target_root)
     manifests = manifest_files(content_root)
-    oodle = Oodle()
+    oodle = Oodle(parallel=True) if parallel_oodle else Oodle()
 
     print(f"Warframe/update-patch root: {target_root}")
     print(f"OpenWF Content: {content_root}")
@@ -5659,6 +5683,7 @@ def run(
     planned_download_assets, planned_download_bytes = plan_manifest_downloads(
         repair_assets,
         content_root=repair_content_root,
+        source_content_root=content_root,
         oodle=oodle,
         resolver=type_resolver,
         base_type_hints=base_type_hints,
@@ -6034,6 +6059,11 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--parallel-oodle",
+        action="store_true",
+        help="allow independent CDN workers to decompress concurrently (experimental)",
+    )
+    parser.add_argument(
         "--type-cache",
         type=Path,
         metavar="DIRECTORY",
@@ -6060,7 +6090,7 @@ def main() -> int:
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
                 or args.base_fingerprint is not None or args.type_cache is not None
-                or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
+                or args.parallel_oodle or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
             if args.extract_metadata is not None:
@@ -6103,6 +6133,7 @@ def main() -> int:
                 download_workers=args.download_workers,
                 expected_base_fingerprint=args.base_fingerprint,
                 type_cache=args.type_cache,
+                parallel_oodle=args.parallel_oodle,
             )
     except KeyboardInterrupt:
         print_warning("Interrupted by user.", file=sys.stderr)

@@ -594,6 +594,34 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertEqual(repair.main(), 0)
             dump.assert_called_once_with(Path("game"), Path("out"))
 
+class StrippedPreflightTests(unittest.TestCase):
+    def test_verified_export_does_not_read_or_verify_source_twice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            target = root / "target"
+            asset = repair.ManifestAsset("0", "stripped", "/Test.bin", bytes(16), 1)
+            name = repair.cache_name(asset.logical_path, 0x44, asset.hash_b64, asset.namespace)
+            original = source / name
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"fixture")
+            observation = repair.ObservedObject("0", "/Test.bin", 0x44, asset.hash_b64, original)
+            with redirect_stdout(io.StringIO()):
+                evidence = repair.build_patch_type_evidence([observation], None, None)
+            resolver = repair.TypeResolver(None, None, evidence)
+            cached = {}
+            with patch.object(repair, "verify_shcc", return_value=True) as verify, \
+                    patch.object(repair, "atomic_write") as write, redirect_stdout(io.StringIO()):
+                planned, total = repair.plan_manifest_downloads(
+                    [asset], content_root=target, source_content_root=source, oodle=object(),
+                    resolver=resolver, base_type_hints={}, base_group_type_hints={},
+                    openwf_hints={}, cached_results=cached,
+                )
+            self.assertEqual((planned, total), ([], 0))
+            self.assertEqual(cached[asset.key][0], "copied")
+            verify.assert_called_once()
+            self.assertEqual(write.call_args.args[:2], (target / name, b"fixture"))
+
 class BaseComparisonTests(unittest.TestCase):
     @staticmethod
     def asset(name, digest):
@@ -833,6 +861,44 @@ class OptionalExeExtractionTests(unittest.TestCase):
         with patch.object(repair, "_WarframeTypeExtractor", ExpectedFailureExtractor):
             with self.assertRaisesRegex(repair.RepairError, "known extractor failure"):
                 repair.extract_type_tables_from_exe(Path("Warframe.x64.exe"))
+
+class ParallelOodleTests(unittest.TestCase):
+    def test_independent_decode_calls_can_overlap_when_enabled(self):
+        decoder = repair.Oodle(parallel=True)
+        barrier = threading.Barrier(2, timeout=3)
+
+        def fake_decode(data, size):
+            barrier.wait()
+            return data * size, size
+
+        with patch.object(decoder, "_decompress_call", side_effect=fake_decode):
+            with repair.ThreadPoolExecutor(max_workers=2) as pool:
+                a = pool.submit(decoder.decompress, b"A", 4)
+                b = pool.submit(decoder.decompress, b"B", 3)
+                self.assertEqual(a.result(timeout=5), b"AAAA")
+                self.assertEqual(b.result(timeout=5), b"BBB")
+
+    def test_default_decoder_serializes_calls(self):
+        decoder = repair.Oodle()
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def fake_decode(data, size):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+            return data * size, size
+
+        with patch.object(decoder, "_decompress_call", side_effect=fake_decode):
+            with repair.ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertEqual(list(pool.map(lambda i: decoder.decompress(b"A", i),
+                                               range(1, 5))), [b"A", b"AA", b"AAA", b"AAAA"])
+        self.assertEqual(peak, 1)
 
 class TypeCacheTests(unittest.TestCase):
     def test_exact_executable_content_and_cache_corruption(self):
