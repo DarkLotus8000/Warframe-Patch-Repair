@@ -3101,22 +3101,20 @@ def download_asset(
                     size_mismatch = (
                         expected_size is not None and len(body) != expected_size
                     )
-                    if overall_progress is not None:
-                        overall_progress.commit_attempt(len(body))
                     if size_mismatch:
                         if overall_progress is not None:
                             with overall_progress.message_scope():
                                 print_warning(
                                     f"Manifest CDN size for {display_name} was "
                                     f"{_format_bytes(expected_size or 0)}, but the verified response was "
-                                    f"{_format_bytes(len(body))}; the running total was adjusted.",
+                                    f"{_format_bytes(len(body))}; the total will be adjusted after saving.",
                                     prefix="[Saving]",
                                 )
                         else:
                             print_warning(
                                 f"Manifest CDN size for {display_name} was "
                                 f"{_format_bytes(expected_size or 0)}, but the verified response was "
-                                f"{_format_bytes(len(body))}; the running total was adjusted.",
+                                f"{_format_bytes(len(body))}.",
                                 prefix="[Saving]",
                             )
                     return body, None, 200
@@ -3844,6 +3842,7 @@ def repair_object(
     label: str,
     expected_size: int | None = None,
     overall_progress: OverallDownloadProgress | None = None,
+    invalid_exact: tuple[Path, str] | None = None,
 ) -> tuple[str, str | None, int | None]:
     try:
         destination = local_path(content_root, name)
@@ -3851,7 +3850,14 @@ def repair_object(
         return "failed", _single_line_console_text(exc), None
     existed = destination.is_file()
 
-    if existed:
+    if existed and invalid_exact is not None and destination == invalid_exact[0]:
+        message = f"[{label} repairing] Existing asset is invalid: {name} | {invalid_exact[1]}"
+        if overall_progress is not None:
+            with overall_progress.message_scope():
+                print(message)
+        else:
+            print(message)
+    elif existed:
         try:
             existing = destination.read_bytes()
         except OSError as exc:
@@ -3886,17 +3892,19 @@ def repair_object(
                 # throughout the replacement transfer and verification.
                 del existing
 
-    url = cdn_url(name)
-    body, error, http_status = download_asset(
-        url,
-        display_name=name,
-        expected_hash=expected_hash,
-        oodle=oodle,
-        expected_size=expected_size,
-        overall_progress=overall_progress,
-    )
+    saved = False
+    try:
+        body, error, http_status = download_asset(
+            cdn_url(name),
+            display_name=name,
+            expected_hash=expected_hash,
+            oodle=oodle,
+            expected_size=expected_size,
+            overall_progress=overall_progress,
+        )
+        if body is None:
+            return "failed", error or "downloaded object verification failed", http_status
 
-    if body is not None:
         try:
             atomic_write(
                 destination,
@@ -3907,9 +3915,13 @@ def repair_object(
             )
         except (OSError, RepairError) as exc:
             return "failed", f"could not save downloaded asset: {_single_line_console_text(exc)}", http_status
+        if overall_progress is not None:
+            overall_progress.commit_attempt(len(body))
+        saved = True
         return ("repaired" if existed else "downloaded"), "CDN", http_status
-
-    return "failed", error or "downloaded object verification failed", http_status
+    finally:
+        if overall_progress is not None and not saved:
+            overall_progress.rollback_attempt()
 
 def extract_openwf_missing_objects(log_path: Path) -> tuple[list[str], int, bool]:
     # Keep only unique requests, not the full trace or a second split-lines
@@ -5125,6 +5137,7 @@ def repair_manifest_asset(
     overall_progress: OverallDownloadProgress | None = None,
 ) -> ManifestRepairResult:
     exact_object = _existing_exact_object(resolver, asset)
+    invalid_exact: tuple[Path, str] | None = None
     if exact_object is not None:
         try:
             existing = exact_object.path.read_bytes()
@@ -5139,14 +5152,16 @@ def repair_manifest_asset(
             else:
                 print(message)
         else:
-            if verify_shcc(
-                existing,
-                asset.hash_b64,
-                oodle,
-                progress_name=(
-                    exact_object.path.name if overall_progress is None else None
-                ),
-            ):
+            try:
+                validate_shcc(
+                    existing,
+                    asset.hash_b64,
+                    oodle,
+                    progress_name=exact_object.path.name if overall_progress is None else None,
+                )
+            except RepairError as exc:
+                invalid_exact = (exact_object.path, _single_line_console_text(exc))
+            else:
                 try:
                     existing_name = exact_object.path.relative_to(source_content_root).as_posix()
                 except ValueError:
@@ -5204,6 +5219,7 @@ def repair_manifest_asset(
         label=label,
         expected_size=asset.cdn_size if overall_progress is not None else None,
         overall_progress=overall_progress,
+        invalid_exact=invalid_exact,
     )
     if detail is None:
         return status, source, name, http_status

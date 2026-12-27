@@ -2607,7 +2607,7 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertNotIn("first", output.getvalue())
         self.assertNotIn("second", output.getvalue())
 
-    def test_download_asset_global_progress_commits_only_verified_retry(self) -> None:
+    def test_download_asset_global_progress_retains_only_verified_retry(self) -> None:
         fake_curl = FakePycurl([
             {"status": 200, "content_length": 4, "chunks": [b"data"]},
             {"status": 200, "content_length": 4, "chunks": [b"data"]},
@@ -2632,9 +2632,10 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertEqual(bytes(body or b""), b"data")
         self.assertIsNone(error)
         self.assertEqual(status, 200)
-        self.assertEqual(progress.completed, 4)
+        self.assertEqual(progress.completed, 0)
         self.assertEqual(progress.wire_bytes, 8)
-        self.assertEqual(progress.files_completed, 1)
+        self.assertEqual(progress.files_completed, 0)
+        self.assertEqual(sum(item[1] for item in progress._active.values()), 4)
         self.assertEqual(fake_curl.created, 1)
         self.assertTrue(
             all(call.kwargs["progress_name"] is None for call in verifier.call_args_list)
@@ -2725,8 +2726,62 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(fake_curl.created, 1)
         self.assertEqual(len(fake_curl.handles[0].history), 2)
-        self.assertEqual(progress.completed, 4)
-        self.assertEqual(progress.files_completed, 1)
+        self.assertEqual(progress.completed, 0)
+        self.assertEqual(progress.files_completed, 0)
+        self.assertEqual(sum(item[1] for item in progress._active.values()), 4)
+
+    def test_repair_progress_commits_only_after_successful_save(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress = repair.OverallDownloadProgress(4, 1)
+
+                def download(*_args, **_kwargs):
+                    progress.start_attempt(4)
+                    progress.update(4)
+                    return b"data", None, 200
+
+                def save(*_args, **_kwargs):
+                    self.assertEqual((progress.completed, progress.files_completed), (0, 0))
+                    if fail:
+                        raise OSError("synthetic write failure")
+
+                with patch.object(repair, "download_asset", side_effect=download), \
+                        patch.object(repair, "atomic_write", side_effect=save), \
+                        redirect_stdout(io.StringIO()):
+                    result = repair.repair_object(
+                        content_root=root, name="0/Test!1_hash", expected_hash="hash",
+                        oodle=object(), label="Completion", expected_size=4,
+                        overall_progress=progress,
+                    )
+                self.assertEqual(result[0], "failed" if fail else "downloaded")
+                self.assertEqual((progress.completed, progress.files_completed),
+                                 (0, 0) if fail else (4, 1))
+                self.assertEqual(progress._active, {})
+                self.assertEqual(progress.wire_bytes, 4)
+
+    def test_invalid_exact_object_is_not_verified_twice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            asset = repair.ManifestAsset("0", "packed", "/Test.bin", bytes(16), 1)
+            name = repair.cache_name(asset.logical_path, 0x44, asset.hash_b64, asset.namespace)
+            original = root / name
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"bad")
+            observation = repair.ObservedObject("0", "/Test.bin", 0x44, asset.hash_b64, original)
+            with redirect_stdout(io.StringIO()):
+                evidence = repair.build_patch_type_evidence([observation], None, None)
+            resolver = repair.TypeResolver(None, None, evidence)
+            with patch.object(repair, "validate_shcc", side_effect=repair.RepairError("invalid")) as verify, \
+                    patch.object(repair, "download_asset", return_value=(b"replacement", None, 200)), \
+                    patch.object(repair, "atomic_write") as save, redirect_stdout(io.StringIO()):
+                result = repair.repair_manifest_asset(
+                    asset, content_root=root, source_content_root=root,
+                    resolver=resolver, oodle=object(), label="Completion"
+                )
+            self.assertEqual(result[0], "repaired")
+            verify.assert_called_once()
+            self.assertEqual(save.call_args.args[:2], (original, b"replacement"))
 
     def test_overall_download_progress_rolls_back_retry_and_adjusts_total(self) -> None:
         with redirect_stdout(io.StringIO()):

@@ -1134,8 +1134,9 @@ semantics are established.
   Experimental `--parallel-oodle` permits independent calls from existing workers,
   not extra pools. Base disk reads stay ordered.
 - Aggregate progress tracks committed and active bytes, wire speed, ETA and file
-  count. Roll back provisional bytes on retry, adjust total for verified size
-  discrepancies, and exclude direct OpenWF fallback objects whose sizes are unknown.
+  count. Commit only after a successful atomic save; roll back provisional bytes
+  on retry or failed save. Adjust total for verified size discrepancies and
+  exclude direct OpenWF fallback objects whose sizes are unknown.
   Permanent result rows are emitted in deterministic path order without limiting
   worker scheduling. Suppress nested verify/save rows under aggregate progress;
   warnings and retry output use its message lock.
