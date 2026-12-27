@@ -675,7 +675,7 @@ class OverallDownloadProgress:
         return (self.samples[-1][1] - self.samples[0][1]) / elapsed
 
     def _render(self, *, force: bool = False) -> None:
-        if not self.line.interactive:
+        if not self.line.ready(force=force):
             return
         now = time.monotonic()
         speed = self._speed(now)
@@ -2137,38 +2137,51 @@ def _decompress_oodle_payload(
     payload: bytes | bytearray,
     expected_size: int,
     oodle: Oodle,
+    *,
+    progress_name: str | None = None,
 ) -> bytes:
     output = bytearray()
     offset = 0
 
-    while len(output) < expected_size:
-        if offset + 8 > len(payload):
-            raise RepairError("Truncated Oodle block header.")
+    progress = (DownloadProgress(progress_name, expected_size, label="Decompressing", show_after=0.15)
+                if progress_name is not None and expected_size >= VERIFY_PROGRESS_MIN_BYTES else None)
+    try:
+        while len(output) < expected_size:
+            if offset + 8 > len(payload):
+                raise RepairError("Truncated Oodle block header.")
 
-        block_info = payload[offset:offset + 8]
-        offset += 8
+            block_info = payload[offset:offset + 8]
+            offset += 8
 
-        if block_info[0] != 0x80 or (block_info[7] & 0x0F) != 0x01:
-            raise RepairError("Unexpected Oodle block header.")
+            if block_info[0] != 0x80 or (block_info[7] & 0x0F) != 0x01:
+                raise RepairError("Unexpected Oodle block header.")
 
-        num1 = int.from_bytes(block_info[:4], "big")
-        num2 = int.from_bytes(block_info[4:], "big")
-        compressed_size = (num1 >> 2) & 0xFFFFFF
-        decompressed_size = (num2 >> 5) & 0xFFFFFF
+            num1 = int.from_bytes(block_info[:4], "big")
+            num2 = int.from_bytes(block_info[4:], "big")
+            compressed_size = (num1 >> 2) & 0xFFFFFF
+            decompressed_size = (num2 >> 5) & 0xFFFFFF
 
-        if compressed_size <= 0 or decompressed_size <= 0:
-            raise RepairError("Invalid Oodle block size.")
-        if offset + compressed_size > len(payload):
-            raise RepairError("Truncated Oodle block.")
-        if decompressed_size > expected_size - len(output):
-            raise RepairError("Oodle block exceeds remaining SHCC output.")
-        block = payload[offset:offset + compressed_size]
-        offset += compressed_size
+            if compressed_size <= 0 or decompressed_size <= 0:
+                raise RepairError("Invalid Oodle block size.")
+            if offset + compressed_size > len(payload):
+                raise RepairError("Truncated Oodle block.")
+            if decompressed_size > expected_size - len(output):
+                raise RepairError("Oodle block exceeds remaining SHCC output.")
+            block = payload[offset:offset + compressed_size]
+            offset += compressed_size
 
-        if not block or block[0] != 0x8C:
-            raise RepairError("Unexpected Oodle block data.")
+            if not block or block[0] != 0x8C:
+                raise RepairError("Unexpected Oodle block data.")
 
-        output.extend(oodle.decompress(block, decompressed_size))
+            decoded = oodle.decompress(block, decompressed_size)
+            if len(decoded) != decompressed_size:
+                raise RepairError("Oodle block decompressed length mismatch.")
+            output.extend(decoded)
+            if progress is not None:
+                progress.update(decompressed_size)
+    finally:
+        if progress is not None:
+            progress.finish()
 
     if len(output) != expected_size:
         raise RepairError(
@@ -2189,6 +2202,7 @@ def _decode_chunk(
     *,
     footer_offset: int | None = None,
     single_header: bool = False,
+    progress_name: str | None = None,
 ) -> tuple[bytes | bytearray, int]:
     chunk_type, decompressed_size, compressed_size, start, end = _chunk_header(data, offset)
     if footer_offset is not None:
@@ -2203,7 +2217,8 @@ def _decode_chunk(
             raise RepairError("Invalid uncompressed SHCC chunk sizes.")
         return payload, end
     if chunk_type == 2:
-        return _decompress_oodle_payload(payload, decompressed_size, oodle), end
+        return _decompress_oodle_payload(payload, decompressed_size, oodle,
+                                         progress_name=progress_name), end
 
     raise RepairError(f"Unsupported SHCC chunk type: {chunk_type}")
 
@@ -2268,6 +2283,7 @@ def shcc_header_and_hash(
         data, 8, oodle,
         footer_offset=len(data) - 5 if verify_container_crc else None,
         single_header=single_header,
+        progress_name=progress_name,
     )
     if len(header) < 16:
         raise RepairError("SHCC header chunk is too short.")
@@ -4761,7 +4777,8 @@ def _load_packages_parent_index(
             progress.render(styled, plain, force=True)
             try:
                 data = path.read_bytes()
-                header, digest = shcc_header_and_hash(data, oodle)
+                progress.finish()
+                header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
                 expected_hash = match.group("hash")
                 actual_hash = b64m_encode(digest)
                 if actual_hash != expected_hash:

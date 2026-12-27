@@ -191,7 +191,7 @@ class PackagesSelectionTests(unittest.TestCase):
             self._make_object(content_root, 0x10, digest_v46, b"v46")
             self._make_object(content_root, 0x11, digest_v47, b"v47")
 
-            def fake_shcc(data: bytes, _oodle):
+            def fake_shcc(data: bytes, _oodle, **_kwargs):
                 if data == b"v46":
                     return packages_header(46), digest_v46
                 if data == b"v47":
@@ -1919,6 +1919,18 @@ class ShccOodleTests(unittest.TestCase):
         ):
             repair._decompress_oodle_payload(payload, decompressed_size, FakeOodle())
 
+    def test_shcc_oodle_rejects_wrong_individual_output_length(self):
+        block = b"\x8Ctest"
+        framed = (0x80000000 | (len(block) << 2)).to_bytes(4, "big")
+        framed += ((4 << 5) | 1).to_bytes(4, "big") + block
+
+        class ShortDecoder:
+            def decompress(self, _block, _size):
+                return b"too"
+
+        with self.assertRaisesRegex(repair.RepairError, "block decompressed length mismatch"):
+            repair._decompress_oodle_payload(framed, 4, ShortDecoder())
+
     def test_cache_windows_legacy_lzf_compression_is_rejected(self) -> None:
         # Valid LZF stream: control 0x02 encodes a three-byte literal run ("ABC").
         # The modern reader intentionally rejects legacy LZF instead of decoding it.
@@ -2058,6 +2070,17 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                 progress.update(12)
                 width.assert_not_called()
             self.assertEqual(progress.current, 12)
+
+    def test_overall_progress_skips_throttled_formatting(self):
+        with patch.object(repair.sys, "stdout", FakeTTY()):
+            progress = repair.OverallDownloadProgress(100, 1)
+            progress.start_attempt(100)
+            with patch.object(progress.line, "ready", return_value=False), patch.object(
+                repair.shutil, "get_terminal_size"
+            ) as width:
+                progress.update(12)
+                width.assert_not_called()
+            self.assertEqual(progress.wire_bytes, 12)
 
     def test_planned_disk_shortage_warns_without_blocking(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(
@@ -2865,15 +2888,14 @@ class DownloadPlanningTests(unittest.TestCase):
                 raise CancelledError()
             raise AssertionError("Worker was not cancelled")
 
-        def fake_as_completed(_futures):
+        def fake_wait(_futures, **_kwargs):
             if not entered.wait(timeout=3.0):
                 raise AssertionError("Worker not started")
             raise KeyboardInterrupt()
-            yield  # Ensure generator exception occurs during result iteration.
 
         with tempfile.TemporaryDirectory() as temp, patch.object(
             repair, "repair_manifest_asset", side_effect=fake_repair
-        ), patch.object(repair, "as_completed", side_effect=fake_as_completed), redirect_stdout(io.StringIO()):
+        ), patch.object(repair, "wait", side_effect=fake_wait), redirect_stdout(io.StringIO()):
             root = Path(temp)
             with self.assertRaises(KeyboardInterrupt):
                 repair.repair_planned_manifest_downloads(
