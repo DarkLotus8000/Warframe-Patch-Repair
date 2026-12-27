@@ -1802,14 +1802,16 @@ def scan_existing_content_objects(content_root: Path) -> list[ObservedObject]:
     progress = ActivityProgress("Scanning patch")
     try:
         for path in content_root.rglob("*"):
-            if not path.is_file():
+            # Most directories and unrelated loose files cannot be CDN objects.
+            # Reject their names before asking the filesystem for file metadata.
+            if "!" not in path.name:
                 continue
             try:
                 relative = path.relative_to(content_root).as_posix()
             except ValueError:
                 continue
             match = CONTENT_OBJECT_RE.fullmatch(relative)
-            if match is None:
+            if match is None or not path.is_file():
                 continue
             observations.append(
                 ObservedObject(
@@ -3664,7 +3666,7 @@ class BaseHeaderCache:
     ):
         self.cache_dir = cache_dir
         self.oodle = oodle
-        self.entries: dict[tuple[str, str], list[CacheEntry]] = {}
+        self.entries: dict[tuple[str, str], CacheEntry | list[CacheEntry]] = {}
         self.scan_errors: dict[str, list[str]] = defaultdict(list)
         self.read_errors: Counter[tuple[str, str]] = Counter()
         self.type_hint_errors: Counter[tuple[str, str]] = Counter()
@@ -3697,7 +3699,12 @@ class BaseHeaderCache:
                         scanned_entries += 1
                         key = (namespace, entry.logical_path)
                         if key in target_keys:
-                            self.entries.setdefault(key, []).append(entry)
+                            previous = self.entries.setdefault(key, entry)
+                            if previous is not entry:
+                                if isinstance(previous, list):
+                                    previous.append(entry)
+                                else:
+                                    self.entries[key] = [previous, entry]
                             matched_entries += 1
                         if scanned_entries == 1 or scanned_entries % 512 == 0:
                             progress.update(
@@ -3715,8 +3722,8 @@ class BaseHeaderCache:
 
     def read_order(self, asset: ManifestAsset) -> tuple[str, int, str, str]:
         entries = self.entries.get((asset.namespace, asset.logical_path))
-        if entries:
-            first = entries[0]
+        if entries is not None:
+            first = entries[0] if isinstance(entries, list) else entries
             return first.cache_path.name, first.offset, asset.namespace, asset.logical_path
         return "", 0, asset.namespace, asset.logical_path
 
@@ -3747,7 +3754,10 @@ class BaseHeaderCache:
     ) -> tuple[list[tuple[bytes, int | None, CacheEntry]], bool]:
         result: list[tuple[bytes, int | None, CacheEntry]] = []
         had_read_error = False
-        for entry in self.entries.get((namespace, logical_path), []):
+        entries = self.entries.get((namespace, logical_path))
+        if entries is None:
+            return result, had_read_error
+        for entry in entries if isinstance(entries, list) else (entries,):
             try:
                 header = self._read_header(entry)
             except RepairError as exc:
@@ -3834,7 +3844,7 @@ def repair_object(
                     existing,
                     expected_hash,
                     oodle,
-                    progress_name=name,
+                    progress_name=name if overall_progress is None else None,
                 )
             except RepairError as exc:
                 message = (
@@ -3848,6 +3858,10 @@ def repair_object(
                     print(message)
             else:
                 return "present", None, None
+            finally:
+                # A rejected existing object can be large. Do not retain it
+                # throughout the replacement transfer and verification.
+                del existing
 
     url = cdn_url(name)
     body, error, http_status = download_asset(
@@ -3874,44 +3888,33 @@ def repair_object(
 
     return "failed", error or "downloaded object verification failed", http_status
 
-def _unique_openwf_404_objects(lines: list[str]) -> list[str]:
-    objects: list[str] = []
-    seen: set[str] = set()
-
-    for line in lines:
-        match = OPENWF_404_RE.search(line)
-        if match is None:
-            continue
-        path = match.group("path")
-        if path not in seen:
-            seen.add(path)
-            objects.append(path)
-
-    return objects
-
 def extract_openwf_missing_objects(log_path: Path) -> tuple[list[str], int, bool]:
+    # Keep only unique requests, not the full trace or a second split-lines
+    # copy. Reset ordered current-session requests at each session boundary.
+    all_objects: set[str] = set()
+    current_objects: dict[str, None] = {}
+    session_found = False
+    progress = ActivityProgress("Scanning OpenWF log")
     try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
+        with log_path.open("r", encoding="utf-8", errors="replace") as log:
+            for index, line in enumerate(log, 1):
+                if "Using log file:" in line:
+                    current_objects.clear()
+                    session_found = True
+                match = OPENWF_404_RE.search(line)
+                if match is not None:
+                    path = match.group("path")
+                    all_objects.add(path)
+                    if session_found:
+                        current_objects[path] = None
+                if index % 4096 == 0:
+                    progress.update(index, extra=f"{len(current_objects)} current 404s")
     except OSError as exc:
         raise RepairError(f"Could not read OpenWF trace log {log_path}: {exc}") from exc
+    finally:
+        progress.finish()
 
-    lines = text.splitlines()
-    all_objects = _unique_openwf_404_objects(lines)
-
-    # Never fall back to the entire daily log. Without a session boundary we cannot
-    # know whether an old 404 belongs to the patch currently being repaired.
-    start_index: int | None = None
-    for index in range(len(lines) - 1, -1, -1):
-        if "Using log file:" in lines[index]:
-            start_index = index
-            break
-
-    if start_index is None:
-        return [], len(all_objects), False
-
-    current_objects = _unique_openwf_404_objects(lines[start_index:])
-    ignored = max(0, len(all_objects) - len(current_objects))
-    return current_objects, ignored, True
+    return list(current_objects), len(all_objects) - len(current_objects), session_found
 
 @dataclass(frozen=True, slots=True)
 class PackagesParentIndex:
@@ -4506,7 +4509,6 @@ def _parse_packages_v46_entity_table(
         )
 
     return parents, directory_blocks, offset
-
 
 def _parse_packages_seeded(
     data: bytes, *, collect_parents: bool
@@ -5149,6 +5151,7 @@ def repair_manifest_asset(
                     existing_name,
                     None,
                 )
+            del existing
 
     type_id, source = _resolve_manifest_asset_type_with_fallbacks(
         asset,
@@ -5242,6 +5245,7 @@ def _manifest_asset_download_preflight(
                     )
                 return False, None
             invalid_exact_path = exact_object.path
+            del existing
 
     type_id, source = _resolve_manifest_asset_type_with_fallbacks(
         asset,
@@ -5487,7 +5491,8 @@ def _print_installed_cache_summary(
     cache: BaseHeaderCache,
     requested_paths: int,
 ) -> None:
-    matched_entries = sum(len(entries) for entries in cache.entries.values())
+    matched_entries = sum(len(entries) if isinstance(entries, list) else 1
+                          for entries in cache.entries.values())
     print(f"{label}: {cache.cache_dir}")
     print(
         f"{label} targeted matches: {matched_entries} "
@@ -5514,6 +5519,24 @@ def _select_manifest_sections(
 def _manifest_object_keys(assets: list[ManifestAsset]) -> set[ManifestAssetKey]:
     return {asset.key for asset in assets}
 
+def _requested_manifest_keys(objects: list[str]) -> set[ManifestAssetKey]:
+    return {(match.group("namespace"), match.group("logical"), match.group("hash"))
+            for path in objects if (match := CDN_OBJECT_RE.fullmatch(path)) is not None}
+
+def _matching_manifest_keys(
+    assets: list[ManifestAsset], requested: set[ManifestAssetKey],
+) -> set[ManifestAssetKey]:
+    if not requested:
+        return set()
+    paths = {path for _, path, _ in requested}
+    matched: set[ManifestAssetKey] = set()
+    for asset in assets:
+        if asset.logical_path in paths:
+            key = asset.key
+            if key in requested:
+                matched.add(key)
+    return matched
+
 def _filter_openwf_by_section(
     objects: list[str],
     all_assets: list[ManifestAsset],
@@ -5522,8 +5545,9 @@ def _filter_openwf_by_section(
 ) -> tuple[list[str], int]:
     if section_mode == "all" or not objects:
         return objects, 0
-    all_keys = _manifest_object_keys(all_assets) if section_mode == "no-stripped" else set()
-    selected_keys = _manifest_object_keys(selected_assets)
+    requested = _requested_manifest_keys(objects)
+    all_keys = _matching_manifest_keys(all_assets, requested) if section_mode == "no-stripped" else set()
+    selected_keys = _matching_manifest_keys(selected_assets, requested)
     kept: list[str] = []
     omitted = 0
     for request_path in objects:
@@ -5726,10 +5750,11 @@ def run(
     manifest_evidence_root = content_root
     if section_mode == "only-stripped":
         manifest_staging, manifest_evidence_root = _stage_manifest_evidence(content_root)
-        manifests = manifest_files(manifest_evidence_root)
         print("[Sections] Manifest completion is staged temporarily; source patch metadata is not modified.")
 
     try:
+        if manifest_staging is not None:
+            manifests = manifest_files(manifest_evidence_root)
         manifest_coverage = complete_target_manifests_from_h_cache(
             manifest_evidence_root,
             manifests,
@@ -5775,6 +5800,15 @@ def run(
             for section in MANIFEST_SECTION_NAMES
         )
     )
+
+    # Only --no-stripped needs the unfiltered inventory for log filtering.
+    # Release its excluded objects before building the large base index.
+    section_filtered_404s = 0
+    if section_mode == "no-stripped":
+        openwf_objects, section_filtered_404s = _filter_openwf_by_section(
+            openwf_objects, all_manifest_assets, manifest_assets, section_mode
+        )
+    del all_manifest_assets
 
     observations = scan_existing_content_objects(content_root)
     print(f"Existing patch CDN objects: {len(observations)}")
@@ -5843,12 +5877,13 @@ def run(
             base_type_hints,
         ) = classify_manifest_against_base(manifest_assets, base_cache)
         changed_new_candidates = len(repair_assets)
-        repair_keys = _manifest_object_keys(repair_assets)
         fontcache_assets = [
             asset
             for asset in manifest_assets
             if "/Temp/FontCache/" in asset.logical_path
         ]
+        # Only FontCache paths can overlap this proactive addition.
+        repair_keys = {asset.key for asset in repair_assets if "/Temp/FontCache/" in asset.logical_path}
         fontcache_already_selected = sum(
             1
             for asset in fontcache_assets
@@ -5865,7 +5900,7 @@ def run(
         base_group_type_hints = _group_namespace_type_hints(base_type_hints, needed_groups)
         base_type_hints = {key: value for key, value in base_type_hints.items()
                            if key in needed_base_keys}
-        del needed_base_keys, needed_groups
+        del needed_base_keys, needed_groups, repair_keys
 
         print(
             "[Base] Comparison result: "
@@ -5903,13 +5938,13 @@ def run(
             if "/Temp/FontCache/" in asset.logical_path
         ]
 
-    openwf_selection_assets = repair_assets if section_mode == "only-stripped" else manifest_assets
-    openwf_objects, section_filtered_404s = _filter_openwf_by_section(
-        openwf_objects, all_manifest_assets, openwf_selection_assets, section_mode
-    )
+    if section_mode == "only-stripped":
+        openwf_objects, section_filtered_404s = _filter_openwf_by_section(
+            openwf_objects, [], repair_assets, section_mode
+        )
     openwf_hints = _openwf_type_hints(openwf_objects)
-    del all_manifest_assets, manifest_assets, openwf_selection_assets
-    repair_asset_keys = _manifest_object_keys(repair_assets)
+    del manifest_assets
+    repair_asset_keys = _matching_manifest_keys(repair_assets, _requested_manifest_keys(openwf_objects))
     manifest_404_hint_count = 0
 
     stripped_output_root: Path | None = None
@@ -5967,7 +6002,7 @@ def run(
     planned_download_results: dict[
         ManifestAssetKey,
         ManifestRepairResult,
-    ] = dict(preflight_results)
+    ] = preflight_results
     if planned_download_files:
         overall_download_progress = OverallDownloadProgress(
             planned_download_bytes,
@@ -5988,6 +6023,7 @@ def run(
                 workers=download_workers,
             )
             planned_download_results.update(downloaded_results)
+            del downloaded_results
         finally:
             overall_download_progress.finish()
         print(
@@ -6053,6 +6089,7 @@ def run(
     openwf_objects = _strip_manifest_404s(
         openwf_objects, repair_asset_keys
     )
+    del planned_download_keys, planned_download_results, preflight_results, repair_asset_keys
 
     if log_path is not None:
         print()

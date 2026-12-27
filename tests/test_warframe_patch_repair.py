@@ -269,7 +269,6 @@ class PackagesSelectionTests(unittest.TestCase):
             self.assertIs(index, expected)
             parser.assert_called_once_with(packages_header(46))
 
-
 class SeededPackagesTests(unittest.TestCase):
     @staticmethod
     def fixture(version=46):
@@ -676,6 +675,24 @@ class BaseComparisonTests(unittest.TestCase):
             self.assertEqual(opens, [cache])
             self.assertEqual([call.args[0].offset for call in read.call_args_list], [0, 16])
             self.assertIsNone(base._stream)
+
+    def test_single_base_entries_and_duplicate_paths_keep_all_candidates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            a, b, c = bytes([1]) * 16, bytes([2]) * 16, bytes([3]) * 16
+            (root / "H.Misc.cache").write_bytes(a + b + c)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(32, 1, 16, 16, 0, 0, b"B")
+            (root / "H.Misc.toc").write_bytes(toc)
+            assets = [self.asset("A", a), self.asset("A", b), self.asset("B", c)]
+            base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/B")}, object())
+            self.assertIsInstance(base.entries[("0", "/B")], repair.CacheEntry)
+            self.assertEqual(len(base.entries[("0", "/A")]), 2)
+            with redirect_stdout(io.StringIO()):
+                changed, unchanged, unknown, _ = repair.classify_manifest_against_base(assets, base)
+            self.assertEqual((changed, unchanged, unknown), ([], 3, 0))
 
     def test_partial_toc_does_not_prove_changed_or_new(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1735,6 +1752,36 @@ class HCacheCompletionTests(unittest.TestCase):
                 with self.assertRaisesRegex(repair.RepairError, "OpenWF trace log is not a file"):
                     repair.run(target_root, base_root, openwf_log=missing_log)
 
+    def test_streamed_openwf_log_preserves_order_and_historical_unique_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "trace.log"
+            log.write_text("\n".join([
+                "GET /0/A!1_AAAA 404", "Using log file: old",
+                "GET /0/B!2_BBBB 404", "GET /0/A!1_AAAA 404",
+                "Using log file: current", "GET /0/C!3_CCCC 404",
+                "GET /0/A!1_AAAA 404", "GET /0/C!3_CCCC 404",
+            ]), encoding="utf-8")
+            with patch.object(Path, "read_text", side_effect=AssertionError("not streaming")):
+                self.assertEqual(repair.extract_openwf_missing_objects(log),
+                                 (["/0/C!3_CCCC", "/0/A!1_AAAA"], 1, True))
+
+    def test_openwf_section_filter_only_indexes_requested_paths(self):
+        first = repair.ManifestAsset("0", "packed", "/First", bytes(16), 0)
+        second = repair.ManifestAsset("9", "stripped", "/Second", bytes([1]) * 16, 0)
+        unrelated = repair.ManifestAsset("0", "packed", "/Unrelated", bytes([2]) * 16, 0)
+        same_path_other_namespace = repair.ManifestAsset("A", "stripped", "/Second", bytes([1]) * 16, 0)
+        first_req = "/" + repair.cache_name(first.logical_path, 1, first.hash_b64, first.namespace)
+        second_req = "/" + repair.cache_name(second.logical_path, 2, second.hash_b64, second.namespace)
+        other_req = "/0/NotInManifest!1_AAAA"
+        objects = [first_req, second_req, other_req]
+        assets = [first, second, unrelated, same_path_other_namespace]
+        self.assertEqual(repair._filter_openwf_by_section(objects, assets, [first, unrelated], "no-stripped"),
+                         ([first_req, other_req], 1))
+        self.assertEqual(repair._filter_openwf_by_section(objects, assets, [second], "only-stripped"),
+                         ([second_req], 2))
+        requested = repair._requested_manifest_keys([second_req])
+        self.assertEqual(repair._matching_manifest_keys(assets, requested), {second.key})
+
     def test_openwf_404s_are_scoped_to_latest_session_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             log_path = Path(temp) / "trace.log"
@@ -2089,7 +2136,6 @@ class FilesystemDiagnosticTests(unittest.TestCase):
         ), redirect_stdout(io.StringIO()) as console:
             repair._report_download_space(Path(temp), 1024)
         self.assertIn("Planned downloads may exceed available space", console.getvalue())
-
 
     def test_local_path_rejects_windows_escape_and_normalized_segments(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -2775,7 +2821,6 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         for number, row in enumerate(rows, 1):
             self.assertIn(f"AshPower{number}_s.bk2", row)
-
 
     def test_base_toc_fingerprint_is_stable_and_detects_edits(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
