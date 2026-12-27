@@ -46,8 +46,8 @@ py warframe_patch_repair.py "D:\Warframe\Live" --extract-metadata "U45-target-me
 
 The command accepts an installation root or its Cache.Windows directory. It collects
 the executable, optional loose build label, Packages.bin, Dependancies.bin (or
-Dependencies.bin), and Languages.bin when available in loose files or H/B/F archives.
-The output directory must not exist.
+Dependencies.bin), Languages.bin and any retained H.Cache.bin/B.Cache.*.bin
+payloads in loose files or H/B/F archives. The output directory must not exist.
 
 - `loose/`, `cache-loose/`, `cached/<archive>/<entry-index>/`: original loose files
   and decompressed installed metadata entries; separate cache components and duplicate
@@ -61,9 +61,19 @@ The output directory must not exist.
 - `report.txt`: source archive/path/offset, sizes, SHA-256, scanned TOC counts,
   TOC magic/version, Packages diagnostics, missing installed metadata and actual errors.
 
-H.Cache.bin, B.Cache.*.bin and index.txt are update/CDN metadata, not expected
-installed cache entries. Obtain them separately from an NCT capture of the
-matching build. Their absence is not checked or reported in this mode.
+Retained H.Cache.bin and B.Cache.*.bin entries are optional; their absence alone
+is not an error and does not produce a missing-file message. Decoded headers
+are checked for the observed H-only self-hash and parsed for version, sections
+and H.Cache family/hash coverage. A verified decoded H.Cache can be reframed
+as a research-only uncompressed SHCC object in `reframed/`. This preserves
+the existing payload and hash, not the original CDN compression or byte size;
+it is not placed into an OpenWF patch. B.Cache payloads are retained without
+duplicating large files into new wrappers. Unknown formats remain available
+as extracted bytes. Do not fabricate missing CDN manifests from TOCs:
+TOCs alone do not prove section membership, CDN object sizes, stripped assets
+or the complete original manifest byte layout. Obtain missing originals from
+a matching NCT capture. `index.txt` is server-side update metadata and is not
+searched for in installed caches.
 Missing installed metadata and sample-only decode observations are recorded in
 the report without per-file console noise. Actual TOC/read/metadata-decode
 errors or an entirely empty metadata export return non-zero. No full cache

@@ -1950,6 +1950,8 @@ def _decompress_oodle_payload(
             raise RepairError("Invalid Oodle block size.")
         if offset + compressed_size > len(payload):
             raise RepairError("Truncated Oodle block.")
+        if decompressed_size > expected_size - len(output):
+            raise RepairError("Oodle block exceeds remaining SHCC output.")
         block = payload[offset:offset + compressed_size]
         offset += compressed_size
 
@@ -3679,6 +3681,35 @@ _CACHE_METADATA_NAMES = {"packages.bin", "dependancies.bin", "dependencies.bin",
 _LOOSE_METADATA_NAMES = _CACHE_METADATA_NAMES | {"warframe.x64.exe", "buildlabel.txt"}
 _METADATA_TOC_RE = re.compile(r"[HBF]\..+\.toc", re.IGNORECASE)
 _METADATA_SAMPLE_LIMIT = 64 * 1024
+_RESEARCH_B_CACHE_RE = re.compile(r"B\.Cache\.[A-Za-z0-9_]+\.bin", re.IGNORECASE)
+
+def _is_research_manifest(name: str) -> bool:
+    return name.casefold() == "h.cache.bin" or _RESEARCH_B_CACHE_RE.fullmatch(name) is not None
+
+def _research_manifest_header(data: bytes, oodle: Oodle) -> tuple[bytes, bool]:
+    """Accept decoded installed data or an already wrapped manifest."""
+    if not data.startswith(SHCC_PREAMBLE):
+        return data, False
+    header, _ = shcc_header_and_hash(data, oodle)
+    _, _, _, _, end = _chunk_header(data, len(SHCC_PREAMBLE))
+    if end != len(data) - 5:
+        raise RepairError("Manifest is not a single-header SHCC object.")
+    return bytes(header), True
+
+def _research_manifest_self_hash(header: bytes) -> bool:
+    if len(header) < 20:
+        return False
+    digest = hashlib.md5(SHCC_PREAMBLE)
+    digest.update(memoryview(header)[16:])
+    return header[:16] == digest.digest()
+
+def _wrap_research_manifest(header: bytes) -> bytes:
+    """Reframe an existing self-hash-verified header without changing its hash."""
+    if not _research_manifest_self_hash(header):
+        raise RepairError("Manifest header self-hash does not match; cannot reframe.")
+    size = len(header)
+    body = SHCC_PREAMBLE + struct.pack("<BII", 0, size, size) + header + b"\x52"
+    return body + struct.pack("<I", crc32c(body))
 
 def dump_research_metadata(root: Path, output: Path) -> int:
     """Collect installed metadata and bounded cache format samples, without CDN requests."""
@@ -3689,6 +3720,8 @@ def dump_research_metadata(root: Path, output: Path) -> int:
     report: list[str] = []
     found: set[str] = set()
     exported = samples = errors = sample_notes = 0
+    h_indexes: dict[bytes, HCacheIndex] = {}
+    b_hashes: dict[str, set[bytes]] = defaultdict(set)
     oodle = Oodle()
 
     def failure(source: str, exc: Exception) -> None:
@@ -3704,20 +3737,56 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         report.append(f"{relative.as_posix()}; {len(data):,} bytes; "
                       f"SHA-256 {hashlib.sha256(data).hexdigest()}; source: {source}")
 
+    def inspect_manifest(relative: Path, source: str, data: bytes) -> None:
+        # Keep the actual bytes even if a future manifest format cannot be parsed.
+        try:
+            header, wrapped = _research_manifest_header(data, oodle)
+            if wrapped:
+                save(Path("decoded") / relative, source, header)
+            version = _manifest_header_version(header)
+            digest = header[:16]
+            self_hash = _research_manifest_self_hash(header)
+            report.append(f"  Manifest v{version}; embedded hash {b64m_encode(digest)}; "
+                          f"header self-hash {'matches' if self_hash else 'not verified'}")
+            if relative.name.casefold() == "h.cache.bin":
+                index = parse_h_cache_header(header)
+                families = [(name, value) for name, value in index.entries.items()
+                            if name.startswith("/") and _RESEARCH_B_CACHE_RE.fullmatch(name[1:])]
+                report.append(f"  H.Cache lists {len(families)} B.Cache families")
+                if self_hash and families:
+                    h_indexes.setdefault(digest, index)
+                    if not wrapped:
+                        # Reframe H.Cache only; large B.Cache headers are already
+                        # available for analysis without duplicating them.
+                        wrapper = _wrap_research_manifest(header)
+                        save((Path("reframed") / relative).with_suffix(".bin.shcc"), source, wrapper)
+            else:
+                counts = Counter(section for section, _, _, _ in parse_manifest_header(header))
+                report.append("  Sections: " + "; ".join(
+                    f"{section} {counts[section]:,}" for section in MANIFEST_SECTION_NAMES))
+                if self_hash:
+                    b_hashes[relative.name.casefold()].add(digest)
+        except RepairError as exc:
+            report.append(f"  Manifest diagnostic unavailable: {exc}")
+
     def save_metadata(relative: Path, source: str, data: bytes, *, packages_header: bool) -> None:
         nonlocal exported
         save(relative, source, data)
         exported += 1
         found.add(relative.name.casefold())
-        if packages_header and relative.name.casefold() == "packages.bin":
-            report.extend(f"  {line}" for line in _packages_diagnostics(data))
+        if packages_header:
+            if relative.name.casefold() == "packages.bin":
+                report.extend(f"  {line}" for line in _packages_diagnostics(data))
+            elif _is_research_manifest(relative.name):
+                inspect_manifest(relative, source, data)
 
     def entry_source(entry: CacheEntry) -> str:
         return (f"{entry.cache_path.name}; {entry.logical_path}; offset {entry.offset}; "
                 f"stored {entry.compressed_len}; decoded {entry.length}")
 
     print("[Metadata] Scanning installed metadata and cache TOCs...")
-    # CDN manifests and index.txt belong to the update capture, not this scan.
+    # Retained manifest payloads are useful. index.txt is server-side update
+    # metadata and is deliberately not searched for here.
     for directory, label in ((cache_dir.parent, "loose"), (cache_dir, "cache-loose")):
         try:
             files = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
@@ -3725,7 +3794,10 @@ def dump_research_metadata(root: Path, output: Path) -> int:
             failure(label, exc)
             continue
         for path in files:
-            if path.name.casefold() not in _LOOSE_METADATA_NAMES or not path.is_file():
+            if (path.name.casefold() not in _LOOSE_METADATA_NAMES
+                    and not _is_research_manifest(path.name)):
+                continue
+            if not path.is_file():
                 continue
             try:
                 save_metadata(Path(label) / path.name, path.name, path.read_bytes(),
@@ -3759,7 +3831,9 @@ def dump_research_metadata(root: Path, output: Path) -> int:
             for index, entry in enumerate(_iter_toc_entries(toc, toc_data)):
                 count += 1
                 parent, _, name = entry.logical_path.rpartition("/")
-                if parent.casefold() in {"", "/cache.windows"} and name.casefold() in _CACHE_METADATA_NAMES:
+                if parent.casefold() in {"", "/cache.windows"} and (
+                    name.casefold() in _CACHE_METADATA_NAMES or _is_research_manifest(name)
+                ):
                     matched = True
                     relative = Path("cached") / toc.stem / str(index) / name
                     source = entry_source(entry)
@@ -3827,6 +3901,24 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                         report.append(f"  H sample hash {digest.hex()}; type 0x{type_id:X}")
             except OSError as exc:
                 failure(source, exc)
+
+    # Compare each verified H.Cache independently. Do not select by timestamp
+    # or merge contradictory manifests from different installed states.
+    for digest, index in h_indexes.items():
+        expected = {
+            name[1:].casefold(): value for name, value in index.entries.items()
+            if name.startswith("/") and _RESEARCH_B_CACHE_RE.fullmatch(name[1:])
+        }
+        matching = sum(value in b_hashes.get(name, ()) for name, value in expected.items())
+        conflicting = sum(name in b_hashes and value not in b_hashes[name]
+                          for name, value in expected.items())
+        report.append(f"H.Cache {b64m_encode(digest)}; verified B.Cache coverage "
+                      f"{matching}/{len(expected)}; {conflicting} mismatched; "
+                      f"{len(expected) - matching - conflicting} not verified")
+        for name, value in sorted(expected.items()):
+            report.append(f"  {name}; {b64m_encode(value)}")
+    if len(h_indexes) > 1:
+        report.append("Multiple distinct verified H.Cache payloads; no active build selected.")
 
     if not tocs:
         report.append("No H/B/F TOCs found.")

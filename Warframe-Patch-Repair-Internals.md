@@ -2037,8 +2037,15 @@ Read the real version field. Use
 on the original base and updated target separately. This collects available
 loose metadata and root H/B/F cache entries, matching TOCs, bounded raw/decoded
 samples and a provenance report without contacting the CDN. Cache components
-are kept separate. The scanner skips CDN-only H.Cache.bin, B.Cache manifests
-and index.txt; obtain these from a matching NCT capture. A missing optional
+are kept separate. The scanner preserves any actual H.Cache.bin and B.Cache manifest
+payloads retained in the installation, attempts structural and self-hash
+validation, and reports verified B.Cache family coverage against each H.Cache.
+A verified decoded H.Cache can be reframed into an uncompressed research-only
+SHCC object without changing its embedded hash. This is not a byte-identical
+CDN reconstruction, and missing manifests are never synthesized from TOCs.
+The original Steam base may contain all languages and DX variants; that
+does not establish stripped entries or original CDN size metadata.
+index.txt is not searched for in installed caches. A missing optional
 installed file or a nonstandard CommonHeader sample is not a scan error.
 Unreadable TOCs or matching metadata are recorded in the report, and readable
 stored metadata is retained if decoding fails.

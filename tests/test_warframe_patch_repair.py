@@ -391,8 +391,8 @@ class ResearchMetadataTests(unittest.TestCase):
                 self.assertEqual(repair.dump_research_metadata(cache, output), 0)
             self.assertEqual((output / "loose/Warframe.x64.exe").read_bytes(), b"exe")
             self.assertFalse(any(output.rglob("index.txt")))
-            self.assertFalse(any(output.rglob("H.Cache.bin")))
-            self.assertFalse(any(output.rglob("B.Cache.Windows_en.bin")))
+            self.assertEqual((output / "cache-loose/H.Cache.bin").read_bytes(), b"meta")
+            self.assertEqual((output / "cache-loose/B.Cache.Windows_en.bin").read_bytes(), b"english")
             self.assertEqual((output / "cached/H.Misc/0/Packages.bin").read_bytes(), packages)
             self.assertEqual((output / "cached/H.Misc/3/Packages.bin").read_bytes(), packages)
             self.assertEqual((output / "cached/H.Misc/1/Dependancies.bin").read_bytes(), b"dependencies")
@@ -403,7 +403,7 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertIn("version: 47", report)
             self.assertIn("Seeded candidate: 1 entities", report)
             self.assertIn("SHA-256", report)
-            self.assertNotIn("B.Cache.", report)
+            self.assertIn("Manifest diagnostic unavailable:", report)
             self.assertNotIn("index.txt", report)
             with self.assertRaises(FileExistsError):
                 repair.dump_research_metadata(root, output)
@@ -420,6 +420,41 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertNotIn("H.Cache.bin", report)
             self.assertNotIn("B.Cache.", report)
             self.assertNotIn("index.txt", report)
+
+    @staticmethod
+    def self_hashed(payload):
+        return repair.hashlib.md5(repair.SHCC_PREAMBLE + payload).digest() + payload
+
+    def test_installed_manifests_are_preserved_and_h_cache_reframed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            b_header = self.self_hashed(struct.pack("<IIII", 14, 0, 0, 0))
+            name = b"/B.Cache.Windows.bin"
+            h_payload = (struct.pack("<III", 13, 1, len(name)) + name +
+                         b_header[:16] + struct.pack("<I", 0))
+            h_header = self.self_hashed(h_payload)
+            self.write_cache(cache, "H.Misc", [
+                ("H.Cache.bin", h_header), ("B.Cache.Windows.bin", b_header),
+            ])
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            self.assertEqual((output / "cached/H.Misc/0/H.Cache.bin").read_bytes(), h_header)
+            self.assertEqual((output / "cached/H.Misc/1/B.Cache.Windows.bin").read_bytes(), b_header)
+            wrapped = (output / "reframed/cached/H.Misc/0/H.Cache.bin.shcc").read_bytes()
+            header, digest = repair.shcc_header_and_hash(wrapped, object())
+            self.assertEqual(header, h_header)
+            self.assertEqual(digest, h_header[:16])
+            index = repair._decode_h_cache_object(wrapped, object(), progress_name="test")
+            self.assertEqual(index.entries["/B.Cache.Windows.bin"], b_header[:16])
+            self.assertIn("verified B.Cache coverage 1/1", (output / "report.txt").read_text(encoding="utf-8"))
+
+    def test_reframe_rejects_changed_payload(self):
+        header = self.self_hashed(struct.pack("<IIII", 13, 0, 0, 0))
+        with self.assertRaisesRegex(repair.RepairError, "self-hash"):
+            repair._wrap_research_manifest(header[:-1] + b"\x01")
 
     def test_bad_toc_keeps_other_extracted_metadata_and_reports_failure(self):
         with tempfile.TemporaryDirectory() as temp:
