@@ -9,6 +9,7 @@ import bisect
 import ctypes
 import errno
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
@@ -874,13 +876,12 @@ class _WarframeTypeExtractor:
         except StopIteration as exc:
             raise RepairError("Warframe executable is missing .text or .rdata.") from exc
 
-        self.tx = self.img[
-            self.text.VirtualAddress:self.text.VirtualAddress + self.text.Misc_VirtualSize
-        ]
+        self.text_lo = self.text.VirtualAddress
+        self.text_hi = min(len(self.img), self.text_lo + self.text.Misc_VirtualSize)
         self.rdata_lo = self.rdata.VirtualAddress
-        self.rd = self.img[
-            self.rdata_lo:self.rdata_lo + self.rdata.Misc_VirtualSize
-        ]
+        self.rdata_hi = min(len(self.img), self.rdata_lo + self.rdata.Misc_VirtualSize)
+        self._getter_results: dict[tuple[int, int], int] = {}
+        self._factory_vtables: dict[int, int | None] = {}
         self.m64 = (1 << 64) - 1
         self.full: dict[str, tuple[str, int]] = {}
         regs = [
@@ -1099,24 +1100,17 @@ class _WarframeTypeExtractor:
             raise self.Fail(f"{ins.address:#x} {mnemonic} {ins.op_str}")
 
     def ext_list(self, getter: int) -> list[str]:
-        x86 = self.x86
-        instructions = list(self.md.disasm(self.img[getter:getter + 8], getter))
-        if not (
-            len(instructions) >= 2
-            and instructions[0].mnemonic == "lea"
-            and instructions[1].mnemonic == "ret"
-            and instructions[0].operands[1].mem.base == x86.X86_REG_RIP
-        ):
+        # The candidate scan already identifies exactly LEA RAX,[RIP+disp32]; RET.
+        # Decode its displacement directly instead of disassembling it again.
+        if (getter < 0 or getter + 8 > len(self.img)
+                or self.img[getter:getter + 3] != b"\x48\x8d\x05"
+                or self.img[getter + 7] != 0xC3):
             return []
-        target = (
-            instructions[0].address
-            + instructions[0].size
-            + instructions[0].operands[1].mem.disp
-        )
+        target = getter + 7 + struct.unpack_from("<i", self.img, getter + 3)[0]
         output: list[str] = []
         for index in range(16):
             pointer_rva = target + 8 * index
-            if not (0 <= pointer_rva < len(self.img) - 8):
+            if not (0 <= pointer_rva <= len(self.img) - 8):
                 break
             value = self.q(pointer_rva)
             if not value or not (0 < value - self.base < len(self.img)):
@@ -1152,26 +1146,34 @@ class _WarframeTypeExtractor:
                 globals_[global_rva] = 0
         raise self.Fail("too many globals")
 
+    def _run_getter(self, function: int, dl: int) -> int:
+        key = (function, dl)
+        if key not in self._getter_results:
+            self._getter_results[key] = self.run(function, dl)
+        return self._getter_results[key]
+
     def extension_rows(self) -> tuple[TypePatternRow, ...]:
         rows: list[TypePatternRow] = []
-        for match in re.finditer(rb"\x48\x8d\x05(....)\xc3", self.tx, re.S):
-            getter = self.text.VirtualAddress + match.start()
+        signature = re.compile(rb"\x48\x8d\x05(....)\xc3", re.S)
+        for match in signature.finditer(self.img, self.text_lo, self.text_hi):
+            getter = match.start()
             patterns = self.ext_list(getter)
             if not patterns or not all(
                 re.fullmatch(r"[A-Za-z0-9_]*\.[A-Za-z0-9]{1,10}", pattern)
                 for pattern in patterns
             ):
                 continue
-            pointer = self.rd.find(struct.pack("<Q", self.base + getter))
+            needle = struct.pack("<Q", self.base + getter)
+            pointer = self.img.find(needle, self.rdata_lo, self.rdata_hi)
             while pointer != -1:
-                slot = self.rdata_lo + pointer + 12 * 8
+                slot = pointer + 12 * 8
                 if slot + 8 > len(self.img):
                     break
                 function = self.q(slot) - self.base
                 try:
-                    windows_type = self.run(function, self.PLATFORM_WINDOWS)
+                    windows_type = self._run_getter(function, self.PLATFORM_WINDOWS)
                     try:
-                        dl5_type = self.run(function, 5)
+                        dl5_type = self._run_getter(function, 5)
                     except self.Fail:
                         dl5_type = None
                     note = (
@@ -1193,7 +1195,7 @@ class _WarframeTypeExtractor:
                                 )
                             except self.Fail:
                                 pass
-                pointer = self.rd.find(struct.pack("<Q", self.base + getter), pointer + 1)
+                pointer = self.img.find(needle, pointer + 1, self.rdata_hi)
 
         seen: set[tuple[int, tuple[str, ...], str]] = set()
         output: list[TypePatternRow] = []
@@ -1232,12 +1234,9 @@ class _WarframeTypeExtractor:
             pdata = next(section for section in self.pe.sections if section.Name.startswith(b".pdata"))
         except StopIteration as exc:
             raise RepairError("Warframe executable is missing .pdata.") from exc
-        data = self.img[pdata.VirtualAddress:pdata.VirtualAddress + pdata.Misc_VirtualSize]
-        starts = sorted(
-            struct.unpack_from("<I", data, offset)[0]
-            for offset in range(0, len(data) - 11, 12)
-            if struct.unpack_from("<I", data, offset)[0]
-        )
+        data = memoryview(self.img)[pdata.VirtualAddress:pdata.VirtualAddress + pdata.Misc_VirtualSize]
+        starts = sorted(start for start, _, _ in struct.iter_unpack("<III", data[:len(data) // 12 * 12])
+                        if start)
         if not starts:
             raise RepairError("Warframe executable has no usable .pdata function entries.")
         return starts
@@ -1248,8 +1247,9 @@ class _WarframeTypeExtractor:
             raise RepairError("Could not locate the native-type registration package string.")
         package += 1
         votes: Counter[int] = Counter()
-        for match in re.finditer(rb"\x48\x8d\x15(....)", self.tx, re.S):
-            address = self.text.VirtualAddress + match.start()
+        signature = re.compile(rb"\x48\x8d\x15(....)", re.S)
+        for match in signature.finditer(self.img, self.text_lo, self.text_hi):
+            address = match.start()
             if address + 7 + struct.unpack("<i", match.group(1))[0] != package:
                 continue
             calls = [
@@ -1309,12 +1309,11 @@ class _WarframeTypeExtractor:
         # The reference find_types.py used NumPy to vectorize this scan. A regex byte scan
         # keeps the repair package to pefile + capstone only while finding the same
         # direct E8 call sites.
-        for match in re.finditer(rb"\xE8", self.tx):
-            pos = match.start()
-            if pos + 5 > len(self.tx):
+        for match in re.compile(rb"\xE8").finditer(self.img, self.text_lo, self.text_hi):
+            site = match.start()
+            if site + 5 > self.text_hi:
                 continue
-            relative = struct.unpack_from("<i", self.tx, pos + 1)[0]
-            site = self.text.VirtualAddress + pos
+            relative = struct.unpack_from("<i", self.img, site + 1)[0]
             if site + 5 + relative != register:
                 continue
 
@@ -1339,7 +1338,10 @@ class _WarframeTypeExtractor:
             if not strings or not package or not text_targets:
                 continue
             path = package + strings[0]
-            vtable = self._vtable_of(text_targets[-1])
+            factory = text_targets[-1]
+            if factory not in self._factory_vtables:
+                self._factory_vtables[factory] = self._vtable_of(factory)
+            vtable = self._factory_vtables[factory]
             if vtable is None:
                 continue
             slot = vtable + 8 * self.TYPE_SLOT
@@ -1347,7 +1349,7 @@ class _WarframeTypeExtractor:
                 continue
             function = self.q(slot) - self.base
             try:
-                type_id = self.run(function, self.PLATFORM_WINDOWS)
+                type_id = self._run_getter(function, self.PLATFORM_WINDOWS)
             except self.Fail:
                 # Platform-dependent native getters are not safe generic Content/0
                 # mappings. The reference extractor records those separately for
@@ -1381,6 +1383,88 @@ def extract_type_tables_from_exe(exe_path: Path) -> ExeTypeTables:
         raise RepairError(
             f"Unexpected Warframe executable analysis failure for {exe_path}: {detail}"
         ) from exc
+
+def _type_cache_key(exe_path: Path) -> str:
+    digest = hashlib.sha256()
+    # Invalidate on any repair-script change, dependency update or executable
+    # byte change. The cache is optional, not part of correctness evidence.
+    with Path(__file__).open("rb") as source:
+        digest.update(hashlib.file_digest(source, "sha256").digest())
+    for dependency in ("capstone", "pefile"):
+        try:
+            revision = package_version(dependency)
+        except PackageNotFoundError:
+            revision = "missing"
+        digest.update(f"{dependency}={revision}\0".encode("utf-8"))
+    with exe_path.open("rb") as source:
+        digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+def _read_type_cache(path: Path, key: str) -> ExeTypeTables:
+    with path.open("r", encoding="utf-8") as source:
+        data = json.load(source)
+    if not isinstance(data, dict) or data.get("key") != key:
+        raise ValueError("Type cache identity differs.")
+
+    def valid_type(value) -> bool:
+        return type(value) is int and 0 <= value <= 0xFFFF
+
+    rows = data.get("extension_rows")
+    native = data.get("native_types")
+    if not isinstance(rows, list) or not isinstance(native, dict):
+        raise ValueError("Invalid cached type tables.")
+    if not all(isinstance(row, list) and len(row) == 3 and valid_type(row[0])
+               and isinstance(row[1], list) and all(isinstance(p, str) for p in row[1])
+               and isinstance(row[2], str) for row in rows):
+        raise ValueError("Invalid cached extension rules.")
+    if not all(isinstance(path, str) and valid_type(type_id) for path, type_id in native.items()):
+        raise ValueError("Invalid cached native types.")
+    return ExeTypeTables(tuple(TypePatternRow(type_id, tuple(patterns), note)
+                               for type_id, patterns, note in rows), native)
+
+def cached_exe_type_tables(exe_path: Path, cache_dir: Path) -> tuple[ExeTypeTables, bool]:
+    """Reuse complete PE analysis across runs only for the same content and parser."""
+    try:
+        key = _type_cache_key(exe_path)
+    except OSError:
+        return extract_type_tables_from_exe(exe_path), False
+    path = cache_dir / (key + ".json")
+    try:
+        return _read_type_cache(path, key), True
+    except (OSError, ValueError, RecursionError):
+        pass
+    tables = extract_type_tables_from_exe(exe_path)
+    # A running update must not populate a cache under an obsolete executable
+    # hash. The extra content read happens only on an explicit cache miss.
+    try:
+        if _type_cache_key(exe_path) != key:
+            raise RepairError("Warframe executable changed during type analysis.")
+    except OSError:
+        return tables, False
+
+    temporary = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir,
+                                         delete=False, suffix=".tmp") as output:
+            temporary = Path(output.name)
+            json.dump({
+                "key": key,
+                "extension_rows": [[row.type_id, row.patterns, row.note]
+                                   for row in tables.extension_rows],
+                "native_types": tables.native_types,
+            }, output, separators=(",", ":"), ensure_ascii=True)
+        os.replace(temporary, path)
+    except OSError:
+        # Optional cache storage must never stop an otherwise valid repair.
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return tables, False
 
 def find_warframe_exe(target_root: Path) -> Path | None:
     direct = target_root / "Warframe.x64.exe"
@@ -1725,6 +1809,7 @@ def build_type_resolver(
     observations: list[ObservedObject],
     *,
     patch_types_only: bool = False,
+    type_cache: Path | None = None,
 ) -> TypeResolver:
     current_tables: ExeTypeTables | None = None
 
@@ -1732,7 +1817,12 @@ def build_type_resolver(
     if exe_path is not None:
         try:
             print(f"[Types] Extracting current-build cache type mappings from: {exe_path}")
-            current_tables = extract_type_tables_from_exe(exe_path)
+            if type_cache is None:
+                current_tables = extract_type_tables_from_exe(exe_path)
+            else:
+                current_tables, hit = cached_exe_type_tables(exe_path, type_cache)
+                if hit:
+                    print("[Types] Reused matching executable type tables from cache.")
             print(
                 f"[Types] Current EXE mappings: {len(current_tables.extension_rows)} "
                 f"filename {_plural(len(current_tables.extension_rows), 'rule')}, "
@@ -5281,6 +5371,7 @@ def run(
     stripped_output: Path | None = None,
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     expected_base_fingerprint: str | None = None,
+    type_cache: Path | None = None,
 ) -> int:
     if expected_base_fingerprint is not None:
         if patch_types_only or base_root is None:
@@ -5436,6 +5527,7 @@ def run(
         packages_index,
         observations,
         patch_types_only=patch_types_only,
+        type_cache=type_cache,
     )
     del observations
 
@@ -5942,6 +6034,12 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--type-cache",
+        type=Path,
+        metavar="DIRECTORY",
+        help="optionally reuse executable type analysis by exact SHA-256 content",
+    )
+    parser.add_argument(
         "-w",
         "--download-workers",
         type=int,
@@ -5961,7 +6059,7 @@ def main() -> int:
             if (
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
-                or args.base_fingerprint is not None
+                or args.base_fingerprint is not None or args.type_cache is not None
                 or args.download_workers != DEFAULT_DOWNLOAD_WORKERS
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
@@ -6004,6 +6102,7 @@ def main() -> int:
                 stripped_output=args.stripped_output,
                 download_workers=args.download_workers,
                 expected_base_fingerprint=args.base_fingerprint,
+                type_cache=args.type_cache,
             )
     except KeyboardInterrupt:
         print_warning("Interrupted by user.", file=sys.stderr)

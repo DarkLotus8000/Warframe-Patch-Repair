@@ -834,6 +834,57 @@ class OptionalExeExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(repair.RepairError, "known extractor failure"):
                 repair.extract_type_tables_from_exe(Path("Warframe.x64.exe"))
 
+class TypeCacheTests(unittest.TestCase):
+    def test_exact_executable_content_and_cache_corruption(self):
+        tables = repair.ExeTypeTables((repair.TypePatternRow(0x20, (".bin",), ""),),
+                                     {"/Lotus/Test": 0x44})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            exe = root / "Warframe.x64.exe"
+            cache = root / "types"
+            exe.write_bytes(b"first")
+            with patch.object(repair, "extract_type_tables_from_exe", return_value=tables) as extract:
+                self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
+                self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, True))
+                extract.assert_called_once_with(exe)
+                next(cache.glob("*.json")).write_text("{broken", encoding="utf-8")
+                self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
+                exe.write_bytes(b"other")
+                self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
+                self.assertEqual(extract.call_count, 3)
+                self.assertEqual(len(list(cache.glob("*.json"))), 2)
+
+    def test_type_cache_write_failure_does_not_prevent_analysis(self):
+        tables = repair.ExeTypeTables((), {"/Lotus/Test": 0x44})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            exe = root / "Warframe.x64.exe"
+            exe.write_bytes(b"fixture")
+            cache = root / "not-directory"
+            cache.write_bytes(b"blocked")
+            with patch.object(repair, "extract_type_tables_from_exe", return_value=tables):
+                self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
+
+    def test_getter_cache_is_per_executable_and_platform(self):
+        extractor = repair._WarframeTypeExtractor.__new__(repair._WarframeTypeExtractor)
+        extractor._getter_results = {}
+        with patch.object(extractor, "run", side_effect=lambda function, dl: function + dl) as run:
+            self.assertEqual(extractor._run_getter(10, 0), 10)
+            self.assertEqual(extractor._run_getter(10, 0), 10)
+            self.assertEqual(extractor._run_getter(10, 5), 15)
+            self.assertEqual(run.call_count, 2)
+
+    def test_extension_getter_displacement_uses_mapped_image(self):
+        extractor = repair._WarframeTypeExtractor.__new__(repair._WarframeTypeExtractor)
+        extractor.base = 0x140000000
+        image = bytearray(80)
+        image[8:16] = b"\x48\x8d\x05" + struct.pack("<i", 32 - 15) + b"\xC3"
+        struct.pack_into("<Q", image, 32, extractor.base + 64)
+        image[64:69] = b".bin\x00"
+        extractor.img = bytes(image)
+        self.assertEqual(extractor.ext_list(8), [".bin"])
+        self.assertEqual(extractor.ext_list(9), [])
+
 class ManifestHeaderTests(unittest.TestCase):
     def test_supported_manifest_version_parses(self) -> None:
         header = empty_manifest(repair.SUPPORTED_MANIFEST_VERSION)

@@ -2608,3 +2608,14 @@ New tests cover stable/change-sensitive TOC fingerprinting, fail-fast mismatch,
 CLI validation, synchronized disk wait/resume, cancelable disk waits, atomic-write
 preservation, queued and active worker cancellation, in-flight libcurl callback abort,
 and redirected-stream ANSI output. The focused suite now contains **85 tests**.
+
+### PE analysis reuse
+
+The extractor scans bounded ranges of one mapped image rather than keeping full
+copies of .text and .rdata. The fixed RIP-relative extension getter is decoded
+from its already-matched instruction bytes. Successful getter evaluations are
+memoized by function and platform; factory-to-vtable results are reused within
+one extraction. An optional `--type-cache DIRECTORY` stores completed type tables
+under an identity including executable content, script content and dependency
+versions. Failed analyses are not cached. Without the option, there is no
+additional executable hash or persistent cache I/O.

@@ -95,6 +95,19 @@ A successful diagnostic on a newer version is not a declaration of repair suppor
 
 Neither extraction mode downloads files or alters existing installation files.
 
+## Repeated analysis of the same build
+
+Optional `--type-cache DIRECTORY` saves the executable's extracted type tables
+as JSON for reuse in subsequent repairs. The identity includes the executable
+SHA-256, repair-script SHA-256 and installed Capstone/pefile versions.
+A changed executable, parser or dependency causes fresh analysis. Missing,
+invalid or unwritable cache files are non-fatal. The default does not create
+a persistent cache or hash the executable an extra time.
+
+```text
+py warframe_patch_repair.py "D:\Patch" "D:\Steam-Base" --type-cache "D:\WFPR-TypeCache"
+```
+
 ## Arguments
 
 | Argument | Description |
@@ -110,6 +123,7 @@ Neither extraction mode downloads files or alters existing installation files.
 | `-s`, `--only-stripped` | Export only changed/new stripped-section assets to a separate OpenWF/Content tree. H.Cache/B.Cache completion is staged temporarily so the source patch is not modified. |
 | `-o`, `--stripped-output <path>` | With `--only-stripped`, use this exact new output directory. |
 | `--base-fingerprint <SHA256>` | Optional previously verified original-base H.TOC fingerprint. Mismatch aborts before patch modifications. |
+| `--type-cache <directory>` | Optional content-addressed PE type-analysis cache for repeated runs. |
 | `-w <N>`, `--download-workers <N>` | Parallel manifest CDN asset downloads. Defaults to **2**; use `1` for sequential downloading/debugging. Accepted range: 1-16. |
 
 ### Argument rules
