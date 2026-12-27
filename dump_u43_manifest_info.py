@@ -27,7 +27,6 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-
 def load_repair_module(script: Path):
     if not script.is_file():
         raise SystemExit(f"Repair script not found: {script}")
@@ -38,7 +37,6 @@ def load_repair_module(script: Path):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
 
 def find_manifests(root: Path, repair):
     found = []
@@ -61,7 +59,6 @@ def find_manifests(root: Path, repair):
         found.append((path, match))
     return sorted(found, key=lambda item: item[0].name.casefold())
 
-
 def find_content_root(manifests) -> Path | None:
     """Return the single OpenWF/Content root containing the discovered manifests."""
     roots = set()
@@ -70,7 +67,6 @@ def find_content_root(manifests) -> Path | None:
         if parent.name == "0" and parent.parent.name == "Content":
             roots.add(parent.parent.resolve())
     return next(iter(roots)) if len(roots) == 1 else None
-
 
 def observed_target_types(content_root: Path | None, repair):
     """Map exact target namespace/path observations to the CDN type IDs in filenames."""
@@ -82,7 +78,6 @@ def observed_target_types(content_root: Path | None, repair):
             observation.type_id
         )
     return result
-
 
 def find_cache_dir(root: Path, explicit: Path | None) -> Path:
     if explicit is not None:
@@ -109,7 +104,6 @@ def find_cache_dir(root: Path, explicit: Path | None) -> Path:
         )
     return candidates[0]
 
-
 def find_tocs(cache_dir: Path):
     return sorted(
         (
@@ -120,19 +114,15 @@ def find_tocs(cache_dir: Path):
         key=lambda p: p.name.casefold(),
     )
 
-
 def normalize_path(path: str) -> str:
     path = path.replace("\\", "/")
     return path if path.startswith("/") else "/" + path
 
-
 def package_from_toc(toc: Path) -> str:
     return toc.name[2:-4]
 
-
 def namespace_from_package(package: str, repair) -> str:
     return repair._cache_namespace_from_package(package)
-
 
 def namespace_for_match(match) -> str:
     kind = match.group("kind")
@@ -143,10 +133,8 @@ def namespace_for_match(match) -> str:
         return "9"
     return "A"
 
-
 def membership_label(splits) -> str:
     return "+".join(x for x in "HBF" if x in splits) or "none"
-
 
 def toc_index_and_cache_validation(tocs, repair):
     memberships = defaultdict(set)
@@ -231,7 +219,6 @@ def toc_index_and_cache_validation(tocs, repair):
         toc_errors,
         cache_rows,
     )
-
 
 def read_h_headers_for_targets(
     assets,
@@ -333,7 +320,6 @@ def read_h_headers_for_targets(
         unavailable_with_exact_target_type,
     )
 
-
 def summarize_h_status(rows, target_hash: bytes, repair):
     if not rows:
         return "absent", "", "", ""
@@ -348,7 +334,6 @@ def summarize_h_status(rows, target_hash: bytes, repair):
     matches = [row for row in readable if row["hash_b64"] == target_b64]
     status = "match" if matches else "mismatch"
     return status, ";".join(hashes), ";".join(types), ";".join(caches)
-
 
 def write_cache_validation(path: Path, cache_rows):
     with path.open("w", newline="", encoding="utf-8-sig") as f:
@@ -390,8 +375,6 @@ def write_cache_validation(path: Path, cache_rows):
                     row["error"],
                 ]
             )
-
-
 
 def inspect_common_header_details(payload: bytes, repair) -> dict:
     """Research-only expansion of the CommonHeader fields used by the repairer."""
@@ -478,7 +461,6 @@ def inspect_common_header_details(payload: bytes, repair) -> dict:
         result["parse_error"] = str(exc).replace("\r", " ").replace("\n", " ")
     return result
 
-
 def _entry_fields(entries) -> dict:
     entries = list(entries or [])
     if not entries:
@@ -497,13 +479,11 @@ def _entry_fields(entries) -> dict:
         "logical_lens": ";".join(str(entry.length) for entry in entries),
     }
 
-
 def _find_cacheplans(root: Path) -> list[Path]:
     return sorted(
         (path for path in root.rglob("*") if path.is_file() and path.name.casefold() == "cacheplan.txt"),
         key=lambda path: str(path).casefold(),
     )
-
 
 def _read_text_best_effort(path: Path) -> str:
     raw = path.read_bytes()
@@ -513,7 +493,6 @@ def _read_text_best_effort(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("latin-1", errors="replace")
-
 
 def write_cacheplan_probe(path: Path, root: Path, candidates) -> int:
     plans = _find_cacheplans(root)
@@ -557,7 +536,6 @@ def write_cacheplan_probe(path: Path, root: Path, candidates) -> int:
             f.write("\n\n")
     return hits
 
-
 def _payload_sample_row(namespace, path, split, entry, repair, oodle, *, decode_limit=16 * 1024 * 1024):
     row = {
         "namespace": namespace,
@@ -586,7 +564,6 @@ def _payload_sample_row(namespace, path, split, entry, repair, oodle, *, decode_
     except Exception as exc:
         row["decode_status"] = "error: " + str(exc).replace("\r", " ").replace("\n", " ")
     return row
-
 
 def probe_compare_manifest_dirs(compare_dirs, candidate_paths, repair, oodle):
     rows = []
@@ -676,7 +653,6 @@ def probe_compare_manifest_dirs(compare_dirs, candidate_paths, repair, oodle):
                     }
                 )
     return rows
-
 
 def write_bit28_research(
     out_dir: Path,
@@ -1353,7 +1329,6 @@ def main() -> int:
     ):
         print(f"  {path}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
