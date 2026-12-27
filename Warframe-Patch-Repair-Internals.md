@@ -385,7 +385,9 @@ workers, matching the official PC updater's observed aggressive fetch pool. `-w 
 `--download-workers 1` preserves the old sequential transport path, while values up to 16 are
 accepted for controlled experiments. Each worker may hold one complete CDN response in memory
 until verification and atomic saving finish, so increasing the worker count also increases peak
-memory pressure; 2 remains the compatibility-oriented default.
+memory pressure; 2 remains the compatibility-oriented default. The executor queues at
+most twice the configured worker count, including completed but not yet printed rows,
+to bound scheduler memory while preserving deterministic output order.
 
 `OverallDownloadProgress` is shared by the workers and keeps separate provisional byte counts per
 thread. One global row reports committed + active bytes, smoothed aggregate wire speed, ETA and
@@ -844,6 +846,13 @@ permissive parser that could misclassify unrelated payload formats.
 ---
 
 # 9. Changed / unchanged / new / unknown classification
+
+Base comparison visits matched target paths in backing archive/offset order, reuses
+one open cache stream at a time, and reads all base candidates for a repeated target
+path only once. This favors HDD locality and avoids retaining a separate per-target-hash
+classification cache. A partial namespace TOC scan cannot establish changed/new
+status for a non-matching target; exact readable hash matches still prove unchanged.
+Type hints are suppressed when the relevant base evidence is incomplete or conflicting.
 
 For each selected target manifest object, normal repair compares the target hash with matching
 base H entries for the same:

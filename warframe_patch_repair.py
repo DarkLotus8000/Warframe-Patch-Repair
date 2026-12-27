@@ -19,10 +19,11 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, defaultdict, deque
-from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 try:
     import google_crc32c as _google_crc32c  # type: ignore
@@ -3164,6 +3165,24 @@ def _warframe_block_lens(data: bytes, offset: int) -> tuple[int, int]:
     decompressed_len = (num2 >> 5) & 0xFFFFFF
     return compressed_len, decompressed_len
 
+def _read_cache_entry_from_stream(entry: CacheEntry, file: BinaryIO, cache_size: int) -> bytes:
+    if min(entry.offset, entry.compressed_len, entry.length) < 0:
+        raise RepairError(f"Negative Cache.Windows entry field for {entry.logical_path}.")
+    if entry.offset > cache_size or entry.compressed_len > cache_size - entry.offset:
+        raise RepairError(
+            f"Cache.Windows entry exceeds cache file bounds for {entry.logical_path}: "
+            f"offset {entry.offset}, compressed length {entry.compressed_len}, "
+            f"cache size {cache_size}: {entry.cache_path.name}"
+        )
+    file.seek(entry.offset)
+    data = file.read(entry.compressed_len)
+    if len(data) != entry.compressed_len:
+        raise RepairError(
+            f"Short read from {entry.cache_path.name}: "
+            f"{len(data)} of {entry.compressed_len} bytes."
+        )
+    return data
+
 def read_cache_entry_raw(entry: CacheEntry) -> bytes:
     if min(entry.offset, entry.compressed_len, entry.length) < 0:
         raise RepairError(f"Negative Cache.Windows entry field for {entry.logical_path}.")
@@ -3172,24 +3191,9 @@ def read_cache_entry_raw(entry: CacheEntry) -> bytes:
 
     try:
         with entry.cache_path.open("rb") as file:
-            cache_size = os.fstat(file.fileno()).st_size
-            if entry.offset > cache_size or entry.compressed_len > cache_size - entry.offset:
-                raise RepairError(
-                    f"Cache.Windows entry exceeds cache file bounds for {entry.logical_path}: "
-                    f"offset {entry.offset}, compressed length {entry.compressed_len}, "
-                    f"cache size {cache_size}: {entry.cache_path.name}"
-                )
-            file.seek(entry.offset)
-            data = file.read(entry.compressed_len)
+            return _read_cache_entry_from_stream(entry, file, os.fstat(file.fileno()).st_size)
     except OSError as exc:
         raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
-
-    if len(data) != entry.compressed_len:
-        raise RepairError(
-            f"Short read from {entry.cache_path.name}: "
-            f"{len(data)} of {entry.compressed_len} bytes."
-        )
-    return data
 
 def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
     return _decode_cache_entry(entry, read_cache_entry_raw(entry), oodle)
@@ -3416,6 +3420,9 @@ class BaseHeaderCache:
         self.scan_errors: dict[str, list[str]] = defaultdict(list)
         self.read_errors: Counter[tuple[str, str]] = Counter()
         self.type_hint_errors: Counter[tuple[str, str]] = Counter()
+        self._stream: BinaryIO | None = None
+        self._stream_path: Path | None = None
+        self._stream_size = 0
 
         if target_keys:
             self._scan(target_keys)
@@ -3458,6 +3465,33 @@ class BaseHeaderCache:
         finally:
             progress.finish()
 
+    def read_order(self, asset: ManifestAsset) -> tuple[str, int, str, str]:
+        entries = self.entries.get((asset.namespace, asset.logical_path))
+        if entries:
+            first = entries[0]
+            return first.cache_path.name, first.offset, asset.namespace, asset.logical_path
+        return "", 0, asset.namespace, asset.logical_path
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.close()
+        self._stream = None
+        self._stream_path = None
+
+    def _read_header(self, entry: CacheEntry) -> bytes:
+        try:
+            if self._stream_path != entry.cache_path:
+                self.close()
+                self._stream = entry.cache_path.open("rb")
+                self._stream_size = os.fstat(self._stream.fileno()).st_size
+                self._stream_path = entry.cache_path
+            assert self._stream is not None
+            raw = _read_cache_entry_from_stream(entry, self._stream, self._stream_size)
+        except OSError as exc:
+            self.close()
+            raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
+        return _decode_cache_entry(entry, raw, self.oodle)
+
     def common_header_metadata(
         self,
         namespace: str,
@@ -3467,7 +3501,7 @@ class BaseHeaderCache:
         had_read_error = False
         for entry in self.entries.get((namespace, logical_path), []):
             try:
-                header = decompress_cache_entry(entry, self.oodle)
+                header = self._read_header(entry)
             except RepairError as exc:
                 had_read_error = True
                 reason = _single_line_console_text(exc)
@@ -4619,52 +4653,46 @@ def classify_manifest_against_base(
     unchanged = 0
     unknown = 0
     base_type_hints: dict[tuple[str, str], int] = {}
-    cached: dict[ManifestAssetKey, tuple[str, int | None]] = {}
+    ambiguous_hints: set[tuple[str, str]] = set()
+    previous_key = None
+    metadata = []
+    incomplete = False
 
     progress = ActivityProgress("Comparing base", len(assets))
     try:
-        for index, asset in enumerate(assets, 1):
-            key = asset.key
-            classification = cached.get(key)
-            if classification is None:
-                metadata, had_read_error = base_cache.common_header_metadata(
-                    asset.namespace, asset.logical_path
-                )
-                exact = [item for item in metadata if item[0] == asset.hash_b64]
-                if exact:
-                    exact_types = {
-                        type_id
-                        for _hash, type_id, _entry in exact
-                        if type_id is not None
-                    }
-                    hint = next(iter(exact_types)) if len(exact_types) == 1 else None
-                    classification = ("unchanged", hint)
-                elif had_read_error:
-                    classification = ("unknown", None)
-                elif metadata:
-                    types = {
-                        type_id
-                        for _hash, type_id, _entry in metadata
-                        if type_id is not None
-                    }
-                    hint = next(iter(types)) if len(types) == 1 else None
-                    classification = ("changed", hint)
-                elif base_cache.namespace_has_scan_errors(asset.namespace):
-                    classification = ("unknown", None)
-                else:
-                    classification = ("new", None)
-                cached[key] = classification
+        # Group target paths by archive and physical offset, not CDN manifest
+        # order. Consecutive hashes for one path share the same base read.
+        for index, asset in enumerate(sorted(assets, key=base_cache.read_order), 1):
+            key = (asset.namespace, asset.logical_path)
+            if key != previous_key:
+                metadata, had_read_error = base_cache.common_header_metadata(*key)
+                incomplete = had_read_error or base_cache.namespace_has_scan_errors(asset.namespace)
+                previous_key = key
+            target_hash = asset.hash_b64
+            exact = [item for item in metadata if item[0] == target_hash]
 
-            state, hint = classification
-            if hint is not None:
-                base_type_hints.setdefault((asset.namespace, asset.logical_path), hint)
-
-            if state == "unchanged":
+            if exact:
                 unchanged += 1
-            elif state == "unknown":
+                candidates = exact if not incomplete else []
+            elif incomplete:
                 unknown += 1
+                candidates = []
             else:
                 changed.append(asset)
+                candidates = metadata
+
+            types = {type_id for _hash, type_id, _entry in candidates if type_id is not None}
+            if len(types) > 1:
+                ambiguous_hints.add(key)
+                base_type_hints.pop(key, None)
+            elif len(types) == 1 and key not in ambiguous_hints:
+                hint = next(iter(types))
+                previous_hint = base_type_hints.get(key)
+                if previous_hint is not None and previous_hint != hint:
+                    ambiguous_hints.add(key)
+                    base_type_hints.pop(key, None)
+                else:
+                    base_type_hints[key] = hint
 
             if index == 1 or index % 256 == 0 or index == len(assets):
                 progress.update(
@@ -4675,6 +4703,7 @@ def classify_manifest_against_base(
                     ),
                 )
     finally:
+        base_cache.close()
         progress.finish()
 
     return changed, unchanged, unknown, base_type_hints
@@ -5015,23 +5044,37 @@ def repair_planned_manifest_downloads(
         thread_name_prefix="WFPR-CDN",
     ) as executor:
         futures = {}
+        remaining = iter(enumerate(ordered_assets))
         try:
-            for index, asset in enumerate(ordered_assets):
+            # Keep only a small bounded queue of futures, even for very large
+            # patches. Results are still printed in deterministic path order.
+            for _ in range(min(len(ordered_assets), workers * 2)):
+                index, asset = next(remaining)
                 futures[executor.submit(repair_one, asset)] = index
             completed: dict[int, ManifestRepairResult] = {}
             next_to_report = 0
-            for future in as_completed(futures):
-                index = futures[future]
-                asset_key, result = future.result()
-                results[asset_key] = result
-                completed[index] = result
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = futures.pop(future)
+                    asset_key, result = future.result()
+                    results[asset_key] = result
+                    completed[index] = result
                 while next_to_report in completed:
                     report_finished(
                         ordered_assets[next_to_report],
                         completed.pop(next_to_report),
                     )
                     next_to_report += 1
-        except KeyboardInterrupt:
+                # Bound the ordered-results buffer too; a slow early download
+                # cannot accumulate arbitrarily many completed rows.
+                while len(futures) + len(completed) < workers * 2:
+                    item = next(remaining, None)
+                    if item is None:
+                        break
+                    index, asset = item
+                    futures[executor.submit(repair_one, asset)] = index
+        except BaseException:
             cancel_event.set()
             for future in futures:
                 future.cancel()
@@ -5086,9 +5129,9 @@ def _filter_openwf_by_section(
     selected_assets: list[ManifestAsset],
     section_mode: str,
 ) -> tuple[list[str], int]:
-    if section_mode == "all":
+    if section_mode == "all" or not objects:
         return objects, 0
-    all_keys = _manifest_object_keys(all_assets)
+    all_keys = _manifest_object_keys(all_assets) if section_mode == "no-stripped" else set()
     selected_keys = _manifest_object_keys(selected_assets)
     kept: list[str] = []
     omitted = 0
@@ -5310,6 +5353,8 @@ def run(
     else:
         selected_manifest_raw = _select_manifest_sections(manifest_assets_raw, section_mode)
         manifest_assets, _ = _dedupe_manifest_assets(selected_manifest_raw)
+        del selected_manifest_raw
+    del manifest_assets_raw
 
     print()
     print(
@@ -5360,6 +5405,7 @@ def run(
         observations,
         patch_types_only=patch_types_only,
     )
+    del observations
 
     base_type_hints: dict[tuple[str, str], int] = {}
     base_group_type_hints: dict[tuple[str, str], int] = {}
@@ -5438,6 +5484,7 @@ def run(
                 "Some target assets could not be classified from the original base. "
                 "They will not be guessed/downloaded."
             )
+        del base_cache, all_manifest_keys
     else:
         changed_new_candidates = 0
         proactive_fontcache = []
@@ -5459,6 +5506,7 @@ def run(
         openwf_objects, all_manifest_assets, openwf_selection_assets, section_mode
     )
     openwf_hints = _openwf_type_hints(openwf_objects)
+    del all_manifest_assets, manifest_assets, openwf_selection_assets
     repair_asset_keys = _manifest_object_keys(repair_assets)
     manifest_404_hint_count = 0
 

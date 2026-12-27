@@ -594,6 +594,58 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertEqual(repair.main(), 0)
             dump.assert_called_once_with(Path("game"), Path("out"))
 
+class BaseComparisonTests(unittest.TestCase):
+    @staticmethod
+    def asset(name, digest):
+        return repair.ManifestAsset("0", "packed", "/" + name, digest, 0)
+
+    def test_base_reads_archive_in_offset_order_and_reuses_stream(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "H.Misc.cache"
+            a, b = bytes([1]) * 16, bytes([2]) * 16
+            cache.write_bytes(a + b)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"B")
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            (root / "H.Misc.toc").write_bytes(toc)
+            assets = [self.asset("B", b), self.asset("A", a), self.asset("A", b)]
+            base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/B")}, object())
+            real_open = Path.open
+            opens = []
+
+            def track_open(path, *args, **kwargs):
+                if path == cache:
+                    opens.append(path)
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", track_open), patch.object(
+                repair, "_read_cache_entry_from_stream", wraps=repair._read_cache_entry_from_stream
+            ) as read, redirect_stdout(io.StringIO()):
+                changed, unchanged, unknown, _ = repair.classify_manifest_against_base(assets, base)
+            self.assertEqual(changed, [assets[2]])
+            self.assertEqual((unchanged, unknown), (2, 0))
+            self.assertEqual(opens, [cache])
+            self.assertEqual([call.args[0].offset for call in read.call_args_list], [0, 16])
+            self.assertIsNone(base._stream)
+
+    def test_partial_toc_does_not_prove_changed_or_new(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            digest = bytes([1]) * 16
+            (root / "H.Misc.cache").write_bytes(digest)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 999, b"Broken")
+            (root / "H.Misc.toc").write_bytes(toc)
+            assets = [self.asset("A", digest), self.asset("A", bytes(16)),
+                      self.asset("Missing", bytes(16))]
+            base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/Missing")}, object())
+            with redirect_stdout(io.StringIO()):
+                changed, unchanged, unknown, hints = repair.classify_manifest_against_base(assets, base)
+            self.assertEqual(changed, [])
+            self.assertEqual((unchanged, unknown, hints), (1, 2, {}))
+
 class TypeEvidenceTests(unittest.TestCase):
     @staticmethod
     def _observation(namespace: str, type_id: int) -> repair.ObservedObject:
@@ -2021,6 +2073,34 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(len(worker_names), 2)
         self.assertTrue(all(name.startswith("WFPR-CDN") for name in worker_names))
+
+    def test_parallel_download_queue_is_bounded(self) -> None:
+        assets = [
+            repair.ManifestAsset("0", "packed", f"/Asset{i:02}.bin", bytes([i]) * 16, 1)
+            for i in range(20)
+        ]
+        real_wait = repair.wait
+        pending_sizes = []
+
+        def track_wait(futures, **kwargs):
+            pending_sizes.append(len(futures))
+            return real_wait(futures, **kwargs)
+
+        def fake_repair(asset, **kwargs):
+            return "downloaded", "CDN", asset.logical_path, 200
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            repair, "repair_manifest_asset", side_effect=fake_repair
+        ), patch.object(repair, "wait", side_effect=track_wait), redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            results = repair.repair_planned_manifest_downloads(
+                assets, content_root=root, source_content_root=root, oodle=object(),
+                resolver=repair.TypeResolver(None, None, None), label="Completion",
+                base_type_hints={}, base_group_type_hints={}, openwf_hints={},
+                overall_progress=repair.OverallDownloadProgress(20, 20), workers=2,
+            )
+        self.assertEqual(len(results), 20)
+        self.assertLessEqual(max(pending_sizes), 4)
 
     def test_parallel_manifest_downloads_worker_one_is_sequential(self) -> None:
         assets = [
