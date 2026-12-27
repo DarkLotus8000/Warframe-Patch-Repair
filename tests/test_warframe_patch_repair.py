@@ -451,6 +451,61 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertEqual(index.entries["/B.Cache.Windows.bin"], b_header[:16])
             self.assertIn("verified B.Cache coverage 1/1", (output / "report.txt").read_text(encoding="utf-8"))
 
+    def test_reframing_preserves_hash_across_shcc_compression(self):
+        name = b"/B.Cache.Windows.bin"
+        payload = struct.pack("<III", 13, 1, len(name)) + name + bytes(16) + bytes(4)
+        header = self.self_hashed(payload)
+        # Simulate the compressed block using a deterministic test decoder;
+        # no native Oodle encoder is needed to exercise the SHCC framing.
+        block = b"\x8Ctest"
+        framed = (0x80000000 | (len(block) << 2)).to_bytes(4, "big")
+        framed += ((len(header) << 5) | 1).to_bytes(4, "big") + block
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, len(header), len(framed))
+        body += framed + b"\x52"
+        compressed = body + struct.pack("<I", repair.crc32c(body))
+
+        class FakeOodle:
+            def decompress(self, data, size):
+                if data != block or size != len(header):
+                    raise AssertionError("Unexpected compressed fixture")
+                return header
+
+        uncompressed = repair._wrap_research_manifest(header)
+        self.assertNotEqual(len(compressed), len(uncompressed))
+        self.assertEqual(repair.shcc_header_and_hash(compressed, FakeOodle()),
+                         repair.shcc_header_and_hash(uncompressed, object()))
+        self.assertEqual(repair._decode_h_cache_object(compressed, FakeOodle(), progress_name="test"),
+                         repair._decode_h_cache_object(uncompressed, object(), progress_name="test"))
+
+    def test_h_cache_rejects_unhashed_extra_chunk(self):
+        header = self.self_hashed(struct.pack("<I", 13) + bytes(4))
+        wrapped = repair._wrap_research_manifest(header)
+        body = wrapped[:-5] + struct.pack("<BII", 0, 1, 1) + b"x\x52"
+        extra = body + struct.pack("<I", repair.crc32c(body))
+        with self.assertRaisesRegex(repair.RepairError, "single-header"):
+            repair._decode_h_cache_object(extra, object(), progress_name="test")
+
+    def test_embedded_match_without_self_hash_not_reported_as_verified(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            b_header = b"\xA5" * 16 + struct.pack("<IIII", 14, 0, 0, 0)
+            name = b"/B.Cache.Windows.bin"
+            h_header = self.self_hashed(struct.pack("<III", 13, 1, len(name)) + name +
+                                        b_header[:16] + bytes(4))
+            self.write_cache(cache, "H.Misc", [
+                ("H.Cache.bin", h_header), ("B.Cache.Windows.bin", b_header),
+                ("B.Cache.Windows.bin", b_header),
+            ])
+            output = root / "research"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            report = (output / "report.txt").read_text(encoding="utf-8")
+            self.assertIn("verified B.Cache coverage 0/1", report)
+            self.assertIn("embedded hash matches; self-hash not verified", report)
+            self.assertIn("Identical payload already inspected.", report)
+
     def test_reframe_rejects_changed_payload(self):
         header = self.self_hashed(struct.pack("<IIII", 13, 0, 0, 0))
         with self.assertRaisesRegex(repair.RepairError, "self-hash"):
@@ -1507,6 +1562,14 @@ class ShccOodleTests(unittest.TestCase):
         data[-1] ^= 0x01
 
         with self.assertRaisesRegex(repair.RepairError, "SHCC CRC32C mismatch"):
+            repair.shcc_header_and_hash(data, object())
+
+    def test_direct_shcc_header_cannot_consume_footer(self) -> None:
+        # Valid container CRC, but the declared header includes the footer marker.
+        digest = bytes(range(16))
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 0, 17, 17) + digest + b"\x52"
+        data = body + struct.pack("<I", repair.crc32c(body))
+        with self.assertRaisesRegex(repair.RepairError, "overlaps the footer"):
             repair.shcc_header_and_hash(data, object())
 
     def test_direct_shcc_wrong_expected_hash_is_rejected(self) -> None:

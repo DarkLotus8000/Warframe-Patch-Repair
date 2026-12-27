@@ -64,10 +64,14 @@ payloads in loose files or H/B/F archives. The output directory must not exist.
 Retained H.Cache.bin and B.Cache.*.bin entries are optional; their absence alone
 is not an error and does not produce a missing-file message. Decoded headers
 are checked for the observed H-only self-hash and parsed for version, sections
-and H.Cache family/hash coverage. A verified decoded H.Cache can be reframed
-as a research-only uncompressed SHCC object in `reframed/`. This preserves
-the existing payload and hash, not the original CDN compression or byte size;
-it is not placed into an OpenWF patch. B.Cache payloads are retained without
+and H.Cache family/hash coverage. A matching embedded B.Cache hash without
+independent self-hash verification is reported separately, not called a
+verified match or a missing family. Identical payloads are inspected once
+while their source files remain preserved. A verified decoded H.Cache can be
+reframed as an uncompressed SHCC object in `reframed/`. This preserves the
+existing payload and embedded hash; compression, CRC32C and container size
+can differ without changing that hash. The research output is not installed
+into an OpenWF patch automatically. B.Cache payloads are retained without
 duplicating large files into new wrappers. Unknown formats remain available
 as extracted bytes. Do not fabricate missing CDN manifests from TOCs:
 TOCs alone do not prove section membership, CDN object sizes, stripped assets

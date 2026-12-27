@@ -2040,9 +2040,15 @@ samples and a provenance report without contacting the CDN. Cache components
 are kept separate. The scanner preserves any actual H.Cache.bin and B.Cache manifest
 payloads retained in the installation, attempts structural and self-hash
 validation, and reports verified B.Cache family coverage against each H.Cache.
-A verified decoded H.Cache can be reframed into an uncompressed research-only
-SHCC object without changing its embedded hash. This is not a byte-identical
-CDN reconstruction, and missing manifests are never synthesized from TOCs.
+A verified decoded H.Cache can be reframed into an uncompressed SHCC object
+without changing its embedded hash. The hash covers the SHCC preamble and
+decoded payload after the embedded hash, not the serialized compression.
+Container size and CRC32C can legitimately differ. Both the production H.Cache
+reader and research wrapper parser require the single header chunk to end
+at the container footer; this avoids accepting unrelated, unhashed chunks.
+A B.Cache header whose embedded hash matches H.Cache but whose self-hash
+cannot be independently verified is reported separately. Missing manifests
+are never synthesized from TOCs.
 The original Steam base may contain all languages and DX variants; that
 does not establish stripped entries or original CDN size metadata.
 index.txt is not searched for in installed caches. A missing optional

@@ -2026,6 +2026,7 @@ def shcc_header_and_hash(
     *,
     progress_name: str | None = None,
     verify_container_crc: bool = True,
+    single_header: bool = False,
 ) -> tuple[bytes, bytes]:
     if len(data) < 17 or data[:8] != SHCC_PREAMBLE:
         raise RepairError("Not an SHCC object.")
@@ -2045,6 +2046,13 @@ def shcc_header_and_hash(
                 f"SHCC CRC32C mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}."
             )
 
+    if verify_container_crc:
+        _, _, _, _, chunk_end = _chunk_header(data, 8)
+        footer_offset = len(data) - 5
+        if chunk_end > footer_offset:
+            raise RepairError("SHCC header chunk overlaps the footer.")
+        if single_header and chunk_end != footer_offset:
+            raise RepairError("Manifest is not a single-header SHCC object.")
     header, _next_offset = _decode_chunk(data, 8, oodle)
     if len(header) < 16:
         raise RepairError("SHCC header chunk is too short.")
@@ -2111,7 +2119,7 @@ def _manifest_header_version(header: bytes) -> int:
 def parse_manifest_header(header: bytes):
     # U44 Cache.bin/B.Cache manifest structure:
     #   embedded object hash[16], u32 version, then service/packed/stripped sections.
-    # Every entry stores path, 16-byte target hash and a packed u32. Real U43/U44
+    # Every entry stores path, 16-byte target hash and a packed u32.
     # U43/U44 evidence establishes that bits 0..28 are the exact CDN byte size.
     # U43 ShrinesIntro.bk2 crosses 256 MiB and directly proves size bit 28; the
     # remaining high bits 29/30/31 correlate with H/B/F cache participation.
@@ -2162,10 +2170,10 @@ def parse_manifest_header(header: bytes):
 
             yield section, path, manifest_hash, info
 
-    trailing = header[offset:]
+    trailing = len(header) - offset
     if trailing:
         raise RepairError(
-            f"Unexpected {len(trailing)} trailing {_plural(len(trailing), 'byte')} in cache manifest."
+            f"Unexpected {trailing} trailing {_plural(trailing, 'byte')} in cache manifest."
         )
 
 @dataclass(frozen=True, slots=True)
@@ -2316,9 +2324,10 @@ def _decode_h_cache_object(
     *,
     progress_name: str,
 ) -> HCacheIndex:
-    header, embedded_hash = shcc_header_and_hash(data, oodle, progress_name=progress_name)
-    calculated_hash = hashlib.md5(SHCC_PREAMBLE + header[16:]).digest()
-    if embedded_hash != calculated_hash:
+    header, _ = shcc_header_and_hash(
+        data, oodle, progress_name=progress_name, single_header=True
+    )
+    if not _manifest_header_self_hash(header):
         raise RepairError(
             "H.Cache embedded object hash does not match its decoded header payload."
         )
@@ -3690,13 +3699,10 @@ def _research_manifest_header(data: bytes, oodle: Oodle) -> tuple[bytes, bool]:
     """Accept decoded installed data or an already wrapped manifest."""
     if not data.startswith(SHCC_PREAMBLE):
         return data, False
-    header, _ = shcc_header_and_hash(data, oodle)
-    _, _, _, _, end = _chunk_header(data, len(SHCC_PREAMBLE))
-    if end != len(data) - 5:
-        raise RepairError("Manifest is not a single-header SHCC object.")
+    header, _ = shcc_header_and_hash(data, oodle, single_header=True)
     return bytes(header), True
 
-def _research_manifest_self_hash(header: bytes) -> bool:
+def _manifest_header_self_hash(header: bytes) -> bool:
     if len(header) < 20:
         return False
     digest = hashlib.md5(SHCC_PREAMBLE)
@@ -3705,7 +3711,7 @@ def _research_manifest_self_hash(header: bytes) -> bool:
 
 def _wrap_research_manifest(header: bytes) -> bytes:
     """Reframe an existing self-hash-verified header without changing its hash."""
-    if not _research_manifest_self_hash(header):
+    if not _manifest_header_self_hash(header):
         raise RepairError("Manifest header self-hash does not match; cannot reframe.")
     size = len(header)
     body = SHCC_PREAMBLE + struct.pack("<BII", 0, size, size) + header + b"\x52"
@@ -3722,6 +3728,8 @@ def dump_research_metadata(root: Path, output: Path) -> int:
     exported = samples = errors = sample_notes = 0
     h_indexes: dict[bytes, HCacheIndex] = {}
     b_hashes: dict[str, set[bytes]] = defaultdict(set)
+    b_verified_hashes: dict[str, set[bytes]] = defaultdict(set)
+    inspected_payloads: set[tuple[str, str]] = set()
     oodle = Oodle()
 
     def failure(source: str, exc: Exception) -> None:
@@ -3729,13 +3737,15 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         errors += 1
         report.append(f"ERROR: {source}; {exc}")
 
-    def save(relative: Path, source: str, data: bytes) -> None:
+    def save(relative: Path, source: str, data: bytes) -> str:
         destination = output / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("xb") as file:
             file.write(data)
+        digest = hashlib.sha256(data).hexdigest()
         report.append(f"{relative.as_posix()}; {len(data):,} bytes; "
-                      f"SHA-256 {hashlib.sha256(data).hexdigest()}; source: {source}")
+                      f"SHA-256 {digest}; source: {source}")
+        return digest
 
     def inspect_manifest(relative: Path, source: str, data: bytes) -> None:
         # Keep the actual bytes even if a future manifest format cannot be parsed.
@@ -3745,40 +3755,54 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                 save(Path("decoded") / relative, source, header)
             version = _manifest_header_version(header)
             digest = header[:16]
-            self_hash = _research_manifest_self_hash(header)
+            self_hash = _manifest_header_self_hash(header)
             report.append(f"  Manifest v{version}; embedded hash {b64m_encode(digest)}; "
-                          f"header self-hash {'matches' if self_hash else 'not verified'}")
+                          f"header self-hash {'matches' if self_hash else 'not verified'}; "
+                          f"{len(header):,} decoded bytes")
             if relative.name.casefold() == "h.cache.bin":
                 index = parse_h_cache_header(header)
                 families = [(name, value) for name, value in index.entries.items()
                             if name.startswith("/") and _RESEARCH_B_CACHE_RE.fullmatch(name[1:])]
                 report.append(f"  H.Cache lists {len(families)} B.Cache families")
                 if self_hash and families:
-                    h_indexes.setdefault(digest, index)
+                    if digest in h_indexes:
+                        report.append("  Same verified H.Cache payload already indexed.")
+                        return
+                    h_indexes[digest] = index
                     if not wrapped:
                         # Reframe H.Cache only; large B.Cache headers are already
                         # available for analysis without duplicating them.
                         wrapper = _wrap_research_manifest(header)
                         save((Path("reframed") / relative).with_suffix(".bin.shcc"), source, wrapper)
+                        report.append(f"  Uncompressed SHCC: {len(wrapper):,} bytes; "
+                                      f"unchanged embedded hash {b64m_encode(digest)}")
             else:
                 counts = Counter(section for section, _, _, _ in parse_manifest_header(header))
                 report.append("  Sections: " + "; ".join(
                     f"{section} {counts[section]:,}" for section in MANIFEST_SECTION_NAMES))
+                name = relative.name.casefold()
+                b_hashes[name].add(digest)
                 if self_hash:
-                    b_hashes[relative.name.casefold()].add(digest)
+                    b_verified_hashes[name].add(digest)
         except RepairError as exc:
             report.append(f"  Manifest diagnostic unavailable: {exc}")
 
     def save_metadata(relative: Path, source: str, data: bytes, *, packages_header: bool) -> None:
         nonlocal exported
-        save(relative, source, data)
+        digest = save(relative, source, data)
         exported += 1
-        found.add(relative.name.casefold())
-        if packages_header:
-            if relative.name.casefold() == "packages.bin":
+        name = relative.name.casefold()
+        found.add(name)
+        if packages_header and (name == "packages.bin" or _is_research_manifest(name)):
+            identity = (name, digest)
+            if identity in inspected_payloads:
+                report.append("  Identical payload already inspected.")
+                return
+            if name == "packages.bin":
                 report.extend(f"  {line}" for line in _packages_diagnostics(data))
-            elif _is_research_manifest(relative.name):
+            else:
                 inspect_manifest(relative, source, data)
+            inspected_payloads.add(identity)
 
     def entry_source(entry: CacheEntry) -> str:
         return (f"{entry.cache_path.name}; {entry.logical_path}; offset {entry.offset}; "
@@ -3905,18 +3929,35 @@ def dump_research_metadata(root: Path, output: Path) -> int:
     # Compare each verified H.Cache independently. Do not select by timestamp
     # or merge contradictory manifests from different installed states.
     for digest, index in h_indexes.items():
-        expected = {
-            name[1:].casefold(): value for name, value in index.entries.items()
+        expected = [
+            (name[1:], value) for name, value in index.entries.items()
             if name.startswith("/") and _RESEARCH_B_CACHE_RE.fullmatch(name[1:])
-        }
-        matching = sum(value in b_hashes.get(name, ()) for name, value in expected.items())
-        conflicting = sum(name in b_hashes and value not in b_hashes[name]
-                          for name, value in expected.items())
-        report.append(f"H.Cache {b64m_encode(digest)}; verified B.Cache coverage "
-                      f"{matching}/{len(expected)}; {conflicting} mismatched; "
-                      f"{len(expected) - matching - conflicting} not verified")
-        for name, value in sorted(expected.items()):
-            report.append(f"  {name}; {b64m_encode(value)}")
+        ]
+        counts: Counter[str] = Counter()
+        for name, value in sorted(expected):
+            key = name.casefold()
+            observed = b_hashes.get(key, set())
+            verified = b_verified_hashes.get(key, set())
+            if value in verified:
+                state = "verified"
+            elif value in observed:
+                state = "embedded hash matches; self-hash not verified"
+            elif verified:
+                state = "verified different hash"
+            elif observed:
+                state = "unverified different hash"
+            else:
+                state = "not verified"
+            counts[state] += 1
+            report.append(f"  {name}; {b64m_encode(value)}; {state}")
+            if observed - {value}:
+                report.append("    Other observed hashes: " + "; ".join(
+                    b64m_encode(other) for other in sorted(observed - {value})))
+        summary = (f"H.Cache {b64m_encode(digest)}; verified B.Cache coverage "
+                   f"{counts['verified']}/{len(expected)}")
+        details = "; ".join(f"{count} {state}" for state, count in sorted(counts.items())
+                            if state != "verified")
+        report.append(summary + (f"; {details}" if details else ""))
     if len(h_indexes) > 1:
         report.append("Multiple distinct verified H.Cache payloads; no active build selected.")
 
