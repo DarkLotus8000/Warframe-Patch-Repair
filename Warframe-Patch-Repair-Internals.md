@@ -85,69 +85,28 @@ B.Cache.Dx12.bin       -> Content/A
 
 ## 4.1 Observed U44 language/variant families
 
-The U44.0.1 and U44.0.2 captures each contain the same 16 suffixed Windows manifest
-families:
+Both U44.0.1 and U44.0.2 contain 16 suffixed Windows families:
 
 ```text
 de en es fr it ja ko pl pt ru tc th tr uk xx zh
 ```
 
-Together with unsuffixed `B.Cache.Windows.bin`, `B.Cache.Dx11.bin` and
-`B.Cache.Dx12.bin`, that makes 19 observed target manifest families in each capture.
+Together with Windows, DX11 and DX12, that is 19 families. Treat the Windows
+suffix as an opaque ASCII-alphanumeric token, not a hard-coded language list.
+The observed `_xx` family was byte-identical across those two builds; unchanged
+families can be inherited. DX manifests are unsuffixed.
 
-The suffix is deliberately treated as an opaque namespace token rather than being checked
-against a hard-coded language list. In particular, `_xx` is a real observed U44 family and
-maps to `Content/0_xx`. This document does not assign a semantic meaning to `xx`; the
-important repair behavior is to preserve the manifest family exactly instead of dropping or
-renaming it because it does not look like an ordinary user-facing language code. The captured
-`B.Cache.Windows_xx.bin` object is also byte-for-byte identical between the supplied U44.0.1
-and U44.0.2 samples, illustrating that a hotfix does not necessarily replace every manifest
-family.
+## 4.2 Namespace ownership
 
-Manifest discovery intentionally accepts `B.Cache.Windows.bin` and
-`B.Cache.Windows_<ASCII-alphanumeric-token>.bin` without hard-coding the observed U44 tokens.
-DX manifests are intentionally unsuffixed: only `B.Cache.Dx11.bin` and `B.Cache.Dx12.bin` are
-accepted. This prevents malformed names such as `Windows__xx` or `Dx11_de` from being treated
-as separate manifest identities that later collapse into the same CDN namespace.
+The owning manifest/cache family determines the namespace, never a filename
+marker such as `_en`. Type learning may share evidence within the normal
+Windows/language group, but DX11 and DX12 remain separate from each other
+and from group 0.
 
-## 4.2 Why language is not inferred from filenames
-
-A filename can contain apparent language markers, but that is not authoritative enough to
-select a namespace.
-
-For example, something named like:
-
-```text
-F_en_sdf.png
-```
-
-must not automatically be treated as `Content/0_en` merely because `_en` occurs in the name.
-
-The namespace comes from the manifest/cache family that owns the entry. This avoids crossing
-language families when two logical paths or filename patterns resemble one another.
-
-## 4.3 Namespace groups used by type learning
-
-For some type-learning operations, namespaces are grouped so related Windows language
-namespaces can share appropriate evidence while shader families remain isolated.
-
-The important design constraint is that DX11 and DX12 are not allowed to collide with each
-other or with ordinary `Content/0` evidence.
-
-A type learned from a DX11 shader object must not become a generic answer for a DX12 shader
-with the same suffix.
-
-## 4.4 Voiceover language behavior
-
-The supplied U44.0.1/U44.0.2 target sets do not contain a separate `B.Cache.LanguageVO` or
-`B.Cache.VO*` family. Voice/dialog content is carried by the existing Windows language/variant
-manifests. In particular, the retained `Windows_en` and `Windows_zh` manifests contain dialog/audio
-paths, and manifest ownership remains authoritative even when a filename contains another language
-marker. For example, an `_en.wav` entry owned by `B.Cache.Windows_zh` maps to `Content/0_zh`.
-
-`LanguageVO` is therefore treated as launcher/runtime selection context, not as another manifest
-namespace grammar. Do not hard-code the currently observed VO choices into repair logic; future
-builds may add languages without changing the ownership rule.
+The U44 captures had no separate LanguageVO/VO manifest family. Dialog/audio
+paths occur in Windows language manifests; an observed `_en.wav` owned by
+Windows_zh belongs to namespace 0_zh. LanguageVO is launcher/runtime context,
+not a new namespace grammar.
 
 ---
 
@@ -722,7 +681,7 @@ normal delta repair is preferred.
 
 ---
 
-# 12. Type-resolution order
+# 11. Type-resolution order
 
 For a manifest asset, the current effective order is:
 
@@ -747,7 +706,7 @@ DX namespaces use platform-aware rules, not generic native registrations.
 
 ---
 
-# 13. Patch-local type learning
+# 12. Patch-local type learning
 
 Record namespace, logical path, type ID, expected hash and filesystem path from
 captured CDN filenames. Exact namespace/path, namespace-group/path and exact
@@ -762,7 +721,7 @@ Same-path group evidence also covers root-level service objects such as Language
 
 ---
 
-# 14. Packages parent evidence
+# 13. Packages parent evidence
 
 Only the child → parent index is required; decoding all property payloads is
 unnecessary. Learn numeric types by following observed objects' parent chains
@@ -775,7 +734,7 @@ agree on one type. This is semantic evidence, not fuzzy filename matching.
 
 ---
 
-# 15. Packages.bin v46 parser: verified U44 layout
+# 14. Packages.bin v46 parser: verified U44 layout
 
 The current standalone parser intentionally supports only:
 
@@ -789,9 +748,7 @@ Earlier experimental fallback parsers were removed from the current source. Git 
 right place to preserve unvalidated ideas; production repair should contain formats that are
 known to work.
 
-## 15.1 Fixed header checks
-
-The current parser verifies:
+## 14.1 Fixed header checks
 
 ```text
 u32 @ 16 == 20      # header size
@@ -799,12 +756,10 @@ u32 @ 20 == 46      # Packages version
 u32 @ 24 == 1       # flags
 ```
 
-A version other than 46 is rejected.
+Only v46 is production-supported; do not broaden the version gate without
+real-build validation.
 
-This is deliberate. Do **not** change `version != 46` into a broad `version >= 46` test just to
-make a future build run.
-
-## 15.2 Why the locator does not use fixed build offsets
+## 14.2 Why the locator does not use fixed build offsets
 
 Real Packages.bin files are large and contain metadata/compressed regions before the entity
 table. Hard-coding a byte offset from one build would be fragile.
@@ -823,7 +778,7 @@ confirm the new locator before that fallback is removed.
 
 The structural fallback anchors itself using structural invariants.
 
-## 15.3 Zstandard dictionary anchor
+## 14.3 Zstandard dictionary anchor
 
 The locator searches for the embedded full Zstandard dictionary magic:
 
@@ -841,7 +796,7 @@ u32 at entity_count offset         -> entity_count
 
 Candidates with implausible lengths/counts are discarded.
 
-## 15.4 Locating the entity table
+## 14.4 Locating the entity table
 
 After `entity_count`, the verified U44 sample contained nearby metadata before the directory
 blocks. Instead of assuming the observed gap is universally 15 bytes, the code scans a small
@@ -852,7 +807,7 @@ entities**.
 
 This is significantly stronger than accepting a position because one marker happens to match.
 
-## 15.5 Directory-block structure
+## 14.5 Directory-block structure
 
 The v46 entity table is organized as shared-directory blocks.
 
@@ -877,18 +832,10 @@ parent bytes
 
 The one-byte directory metadata is intentionally treated as opaque.
 
-### Why that byte is not hard-coded
+Real U44.0.1 directory blocks contain both 0x00 and 0x01 metadata values;
+do not require a fixed marker.
 
-One verified sample initially suggested a fixed marker such as `0x01`. Real U44.0.1 data later
-contained `0x00` in other directory blocks, and the reference decoder simply advanced over the
-byte.
-
-Hard-coding `0x01` would therefore reject a valid real file.
-
-That bug is exactly the kind of thing this document is intended to prevent from being
-reintroduced.
-
-## 15.6 Text decoding
+## 14.6 Text decoding
 
 Packages byte strings are decoded with latin-1 semantics after structural validation.
 
@@ -897,7 +844,7 @@ path has a high-bit byte would be unnecessarily fragile.
 
 Embedded NULs/control-like path corruption are still rejected where appropriate.
 
-## 15.7 Parent normalization
+## 14.7 Parent normalization
 
 For each full child path:
 
@@ -921,7 +868,7 @@ Parent chains are followed with:
 - a maximum depth of 128;
 - stop on empty/missing parent.
 
-## 15.8 Full structural validation before trust
+## 14.8 Full structural validation before trust
 
 The seeded path validates and collects parents in one traversal. The structural
 fallback dry-parses a candidate before collecting the mapping. Both require exact
@@ -930,7 +877,7 @@ false-positive table starts, not against changes in the total file size.
 
 ---
 
-# 16. Packages.bin selection, ambiguity and version gating
+# 15. Packages.bin selection, ambiguity and version gating
 
 Captured patches can accumulate stale objects. Selection therefore happens in two separate
 phases:
@@ -954,20 +901,13 @@ repairer must **not** discard the v47 object merely because its parser is unsupp
 silently choose the stale v46 object. Both are valid captured target candidates, so the capture is
 ambiguous and must be cleaned first.
 
-A previous implementation also raised an ambiguity error inside the loader but accidentally
-caught it in generic `RepairError` handling and continued without Packages evidence.
-`PackagesAmbiguityError`, `UnsupportedPackagesVersionError` and
-`UnsupportedPackagesLayoutError` are now re-raised through the normal run path. Missing or
-integrity-broken Packages metadata remains non-fatal because the repairer can still use other
-independent type evidence. Once one Packages object has passed full object integrity, however, a
-format/layout failure is compatibility evidence rather than absence of evidence and must stop the
-run.
-
-Do not collapse these compatibility errors back into the generic non-fatal Packages warning.
+Propagate ambiguity, unsupported-version and unsupported-layout errors through
+the normal run path. Only missing or integrity-broken Packages evidence is
+non-fatal.
 
 ---
 
-# 19. Warframe.x64.exe extraction
+# 16. Warframe.x64.exe extraction
 
 The repairer can derive type mappings from the matching `Warframe.x64.exe` without launching or
 modifying the game.
@@ -987,7 +927,7 @@ patch-local evidence, Packages evidence, base type hints, and optionally OpenWF 
 use `RepairError`, while unexpected parser/emulator exceptions are normalized into `RepairError`
 there so a changed future executable cannot crash the entire repair with a raw traceback.
 
-## 19.1 Why the EXE is better than an embedded table
+## 16.1 Why the EXE is better than an embedded table
 
 A hard-coded mapping snapshot from U44 would be convenient but dangerous:
 
@@ -998,7 +938,7 @@ A hard-coded mapping snapshot from U44 would be convenient but dangerous:
 
 The matching executable is much closer to an authoritative description of the target build.
 
-## 19.2 PE sections used
+## 16.2 PE sections used
 
 The extractor relies on PE information including:
 
@@ -1015,7 +955,7 @@ The extractor relies on PE information including:
 `.pdata` supplies function start information used while recovering native registration call
 sites.
 
-## 19.3 Small x86-64 evaluator
+## 16.3 Small x86-64 evaluator
 
 The extractor does not execute Warframe code natively. It contains a deliberately small x86-64
 evaluator for the instruction subset encountered in cache-type getter functions.
@@ -1035,7 +975,7 @@ Examples of unsafe situations include:
 
 This failure behavior is a feature. An incomplete emulator should not manufacture a type ID.
 
-## 19.4 Extension/pattern rows
+## 16.4 Extension/pattern rows
 
 One extraction path finds extension-list getters in `.text`/`.rdata`, resolves the associated
 cache-type getter, and evaluates it for the Windows platform.
@@ -1058,7 +998,7 @@ Current shader platform labels include:
 0xA -> DX12 (Content/A)
 ```
 
-## 19.5 Native registered types
+## 16.5 Native registered types
 
 The extractor also reconstructs native type registrations.
 
@@ -1077,7 +1017,7 @@ At a high level it:
 Platform-dependent native getters that cannot be safely treated as generic Content/0 mappings
 are skipped.
 
-## 19.6 Matching EXE location
+## 16.6 Matching EXE location
 
 The standalone script currently looks only for:
 
@@ -1097,7 +1037,7 @@ occurs.
 
 ---
 
-# 21. OpenWF trace-log handling
+# 17. OpenWF trace-log handling
 
 Optional `--openwf-log` supplies exact hashed 404 requests. Stream the log
 once; retain unique request names and reset ordered current-session requests
@@ -1112,9 +1052,9 @@ manifest set.
 
 ---
 
-# 22. Section filtering and stripped assets
+# 18. Section filtering and stripped assets
 
-## 22.1 Default mode
+## 18.1 Default mode
 
 All three manifest sections are selected:
 
@@ -1124,7 +1064,7 @@ packed
 stripped
 ```
 
-## 22.2 `--no-stripped`
+## 18.2 `--no-stripped`
 
 The `stripped` section is excluded before base comparison.
 
@@ -1134,7 +1074,7 @@ run incomplete.
 The option is non-destructive. If a stripped object is already present in the patch, the script
 does not delete it.
 
-## 22.3 `--only-stripped`
+## 18.3 `--only-stripped`
 
 Only stripped-section entries are selected and compared against the base.
 
@@ -1164,7 +1104,7 @@ export.
 
 ---
 
-# 24. CachePlan.txt
+# 19. CachePlan.txt
 
 Not a correctness dependency: manifests supply target inventory and H caches
 supply base classification. NCT may use it as an accelerator only if its
@@ -1172,7 +1112,7 @@ semantics are established.
 
 ---
 
-# 25. Download planning and execution
+# 20. Download planning and execution
 
 - Preflight uses the normal exact-object/type/verification rules. Sum
   `info & 0x1FFFFFFF` for actual CDN candidates. Reuse final preflight results.
@@ -1205,7 +1145,7 @@ semantics are established.
 
 ---
 
-# 26. Atomic writes and disk space
+# 21. Atomic writes and disk space
 
 Save verified objects to same-directory `.wfpr-*.tmp` files, then
 `os.replace()` the destination. Preserve the old object on failure/cancellation.
@@ -1220,7 +1160,7 @@ Loose non-parsed metadata is copied and SHA-256 hashed in 1 MiB chunks.
 
 ---
 
-# 27. Windows paths
+# 22. Windows paths
 
 Use absolute extended-length drive/UNC paths (\\?\ and \\?\UNC\) at repair
 and extraction roots before recursive enumeration. Validate ≤255 UTF-16 units per
@@ -1230,7 +1170,7 @@ rename asset filenames to accommodate legacy MAX_PATH.
 
 ---
 
-# 28. Console behavior
+# 23. Console behavior
 
 Reuse cyan counters and byte-progress rendering for scans, parsing, fingerprinting,
 verification, transfers and large exports. Throttle formatting as well as redraws;
@@ -1241,7 +1181,7 @@ QuickEdit during long work. Errors are normalized to one console line.
 
 ---
 
-# 29. CLI and base identity
+# 24. CLI and base identity
 
 See README and `--help` for current arguments. Standard argparse; no long-option
 abbreviation, normal mutually exclusive mode groups, and identical mode validation
@@ -1256,7 +1196,7 @@ CommonHeader results using TOC fingerprint alone.
 
 ---
 
-# 31. Known U44 validation results
+# 25. Known U44 validation results
 
 The current design was developed using real U44 repair cases rather than synthetic format work
 alone.
@@ -1332,7 +1272,7 @@ The exact counts are historical validation evidence, not future invariants.
 
 ---
 
-# 32. Compatibility boundaries
+# 26. Compatibility boundaries
 
 Only validated formats are supported. A historical exact CDN object may no longer
 be served; a 404 differs from parser or type-resolution failure. Preserve original
@@ -1342,7 +1282,7 @@ replace matching-build EXE evidence with hard-coded mappings.
 
 ---
 
-# 33. U45 / future-build validation
+# 27. U45 / future-build validation
 
 1. Preserve the untouched Steam base, incomplete NCT target patch, matching
    executable, original H.Cache/B.Cache/Packages objects, NCT capture and
@@ -1381,7 +1321,7 @@ original stripped inventories, CDN sizes or exact manifest serialization.
 
 ---
 
-# 34. Validation
+# 28. Validation
 
 Run `py -B -m unittest discover -s tests -v` from the repository root.
 Tests cover the parser boundaries, target identity, section selection,
@@ -1397,7 +1337,7 @@ behavior, new-build format compatibility or client acceptance.
 
 ---
 
-# 39. NCT / NPT integration
+# 29. NCT / NPT integration
 
 NCT v2 is intended to integrate repair for incomplete captures. The standalone
 tool remains a recovery path, format reference and regression oracle. NPT handles
@@ -1407,7 +1347,7 @@ coverage before downloading missing assets.
 
 ---
 
-# 40. Research provenance for the integrated EXE type extractor
+# 30. Research provenance for the integrated EXE type extractor
 
 The one-file `_WarframeTypeExtractor` did not originate as a fresh speculative implementation in
 this repair script. It was adapted from two project research-reference scripts retained during

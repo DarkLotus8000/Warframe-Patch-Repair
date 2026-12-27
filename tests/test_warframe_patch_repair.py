@@ -1027,6 +1027,29 @@ class ManifestHeaderTests(unittest.TestCase):
         with self.assertRaisesRegex(repair.RepairError, "Unexpected 1 trailing byte"):
             list(repair.parse_manifest_header(header))
 
+    def test_invalid_manifest_rolls_back_only_its_own_entries(self):
+        digest = bytes(range(16))
+        name = b"/Example.bin"
+        header = digest + struct.pack("<II", 14, 1)
+        header += struct.pack("<I", len(name)) + name + digest + struct.pack("<I", 1)
+        header += struct.pack("<II", 0, 0)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "0"
+            directory.mkdir()
+            manifests = []
+            for family in ("Windows", "Windows_de", "Windows_en"):
+                path = directory / f"B.Cache.{family}.bin!1_{repair.b64m_encode(digest)}"
+                path.write_bytes(b"fixture")
+                manifests.append((path, repair.MANIFEST_RE.fullmatch(path.name)))
+            with patch.object(repair, "_read_manifest_header",
+                              side_effect=[header, header + b"\x00", header]), \
+                    redirect_stdout(io.StringIO()):
+                assets, failures = repair.collect_manifest_assets(manifests, object())
+            self.assertEqual(failures, 1)
+            self.assertEqual([asset.namespace for asset in assets], ["0", "0_en"])
+            self.assertEqual([asset.logical_path for asset in assets], ["/Example.bin"] * 2)
+
     def test_collect_manifest_assets_propagates_unsupported_version(self) -> None:
         class DummyOodle:
             pass
