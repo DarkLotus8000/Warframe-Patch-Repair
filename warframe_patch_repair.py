@@ -205,7 +205,7 @@ def _extended_windows_path(absolute: str) -> str:
 def _io_path(path: Path) -> Path:
     # Prefix roots before recursive enumeration, not only individual writes:
     # descendants may cross MAX_PATH even when the root itself is short.
-    if os.name == "nt":
+    if os.name == "nt" and not str(path).startswith("\\\\?\\"):
         return Path(_extended_windows_path(os.path.abspath(path)))
     return path
 
@@ -305,7 +305,7 @@ def _require_free_space(path: Path, size: int, display: str, *, reserve: int = D
     usage = shutil.disk_usage(anchor)
     needed = size + reserve
     if usage.free < needed:
-        raise RepairError(
+        raise InsufficientDiskSpaceError(
             f"Insufficient disk space for {display}: {_format_bytes(needed)} needed "
             f"(including reserve), {_format_bytes(usage.free)} available on {anchor}."
         )
@@ -422,6 +422,14 @@ class TransientLine:
         self._visible = False
         self._previous_width = 0
 
+    def ready(self, *, force: bool = False) -> bool:
+        if not self.interactive:
+            return False
+        now = time.monotonic()
+        if not self._visible and now - self.started < self.show_after:
+            return False
+        return force or now - self.last_render >= self.min_interval
+
     def render(
         self,
         styled_text: str,
@@ -493,7 +501,9 @@ class ActivityProgress:
         force: bool = False,
     ) -> None:
         self.current = max(0, current)
-        if not self.line.interactive:
+        # Avoid formatting, color and terminal-size queries on updates that
+        # would be throttled by the renderer anyway.
+        if not self.line.ready(force=force):
             return
 
         if self.total is not None and self.total > 0:
@@ -601,7 +611,7 @@ class DownloadProgress:
 
     def update(self, amount: int, *, force: bool = False) -> None:
         self.completed += amount
-        if not self.line.interactive:
+        if not self.line.ready(force=force):
             return
         now = time.monotonic()
         speed = self._speed(now)
@@ -854,6 +864,9 @@ PACKAGES_OBJECT_RE = re.compile(
     r"^Packages\.bin!(?P<type>[0-9A-Fa-f]+)_(?P<hash>[A-Za-z0-9+\-]+)$"
 )
 class RepairError(RuntimeError):
+    pass
+
+class InsufficientDiskSpaceError(RepairError):
     pass
 
 class UnsupportedManifestVersionError(RepairError):
@@ -1212,47 +1225,56 @@ class _WarframeTypeExtractor:
     def extension_rows(self) -> tuple[TypePatternRow, ...]:
         rows: list[TypePatternRow] = []
         signature = re.compile(rb"\x48\x8d\x05(....)\xc3", re.S)
-        for match in signature.finditer(self.img, self.text_lo, self.text_hi):
-            getter = match.start()
-            patterns = self.ext_list(getter)
-            if not patterns or not all(
-                re.fullmatch(r"[A-Za-z0-9_]*\.[A-Za-z0-9]{1,10}", pattern)
-                for pattern in patterns
-            ):
-                continue
-            needle = struct.pack("<Q", self.base + getter)
-            pointer = self.img.find(needle, self.rdata_lo, self.rdata_hi)
-            while pointer != -1:
-                slot = pointer + 12 * 8
-                if slot + 8 > len(self.img):
-                    break
-                function = self.q(slot) - self.base
-                try:
-                    windows_type = self._run_getter(function, self.PLATFORM_WINDOWS)
+        progress = DownloadProgress("extension rules", self.text_hi - self.text_lo,
+                                    label="Analyzing PE", show_after=0.15)
+        last = self.text_lo
+        try:
+            for match in signature.finditer(self.img, self.text_lo, self.text_hi):
+                getter = match.start()
+                if getter - last >= 1024 * 1024:
+                    progress.update(getter - last)
+                    last = getter
+                patterns = self.ext_list(getter)
+                if not patterns or not all(
+                    re.fullmatch(r"[A-Za-z0-9_]*\.[A-Za-z0-9]{1,10}", pattern)
+                    for pattern in patterns
+                ):
+                    continue
+                needle = struct.pack("<Q", self.base + getter)
+                pointer = self.img.find(needle, self.rdata_lo, self.rdata_hi)
+                while pointer != -1:
+                    slot = pointer + 12 * 8
+                    if slot + 8 > len(self.img):
+                        break
+                    function = self.q(slot) - self.base
                     try:
-                        dl5_type = self._run_getter(function, 5)
-                    except self.Fail:
-                        dl5_type = None
-                    note = (
-                        f"(dl=5: {dl5_type:X})"
-                        if dl5_type is not None and dl5_type != windows_type
-                        else ""
-                    )
-                    rows.append(TypePatternRow(windows_type, tuple(patterns), note))
-                except self.Fail as exc:
-                    if self.runtime_global_of(str(exc)) is not None:
-                        for dl, name in self.SHADER_PLATFORMS.items():
-                            try:
-                                rows.append(
-                                    TypePatternRow(
-                                        self.run_with_globals(function, dl),
-                                        tuple(patterns),
-                                        name,
+                        windows_type = self._run_getter(function, self.PLATFORM_WINDOWS)
+                        try:
+                            dl5_type = self._run_getter(function, 5)
+                        except self.Fail:
+                            dl5_type = None
+                        note = (
+                            f"(dl=5: {dl5_type:X})"
+                            if dl5_type is not None and dl5_type != windows_type
+                            else ""
+                        )
+                        rows.append(TypePatternRow(windows_type, tuple(patterns), note))
+                    except self.Fail as exc:
+                        if self.runtime_global_of(str(exc)) is not None:
+                            for dl, name in self.SHADER_PLATFORMS.items():
+                                try:
+                                    rows.append(
+                                        TypePatternRow(
+                                            self.run_with_globals(function, dl),
+                                            tuple(patterns),
+                                            name,
+                                        )
                                     )
-                                )
-                            except self.Fail:
-                                pass
-                pointer = self.img.find(needle, pointer + 1, self.rdata_hi)
+                                except self.Fail:
+                                    pass
+                    pointer = self.img.find(needle, pointer + 1, self.rdata_hi)
+        finally:
+            progress.finish()
 
         seen: set[tuple[int, tuple[str, ...], str]] = set()
         output: list[TypePatternRow] = []
@@ -1366,54 +1388,64 @@ class _WarframeTypeExtractor:
         # The reference find_types.py used NumPy to vectorize this scan. A regex byte scan
         # keeps the repair package to pefile + capstone only while finding the same
         # direct E8 call sites.
-        for match in re.compile(rb"\xE8").finditer(self.img, self.text_lo, self.text_hi):
-            site = match.start()
-            if site + 5 > self.text_hi:
-                continue
-            relative = struct.unpack_from("<i", self.img, site + 1)[0]
-            if site + 5 + relative != register:
-                continue
-
-            function = fstart(site)
-            if function is None:
-                continue
-            strings: list[str] = []
-            text_targets: list[int] = []
-            for ins in self.md.disasm(self.img[function:site], function):
-                target = self._rip_lea(ins)
-                if target is None:
+        progress = DownloadProgress("native type registrations", self.text_hi - self.text_lo,
+                                    label="Analyzing PE", show_after=0.15)
+        last = self.text_lo
+        try:
+            for match in re.compile(rb"\xE8").finditer(self.img, self.text_lo, self.text_hi):
+                site = match.start()
+                if site - last >= 1024 * 1024:
+                    progress.update(site - last)
+                    last = site
+                if site + 5 > self.text_hi:
                     continue
-                section = self._section_of(target)
-                if section == ".text":
-                    text_targets.append(target)
-                elif section == ".rdata":
-                    value = self._string_at(target)
-                    if value:
-                        strings.append(value)
+                relative = struct.unpack_from("<i", self.img, site + 1)[0]
+                if site + 5 + relative != register:
+                    continue
 
-            package = next((value for value in strings[1:] if value.startswith("/")), None)
-            if not strings or not package or not text_targets:
-                continue
-            path = package + strings[0]
-            factory = text_targets[-1]
-            if factory not in self._factory_vtables:
-                self._factory_vtables[factory] = self._vtable_of(factory)
-            vtable = self._factory_vtables[factory]
-            if vtable is None:
-                continue
-            slot = vtable + 8 * self.TYPE_SLOT
-            if slot + 8 > len(self.img):
-                continue
-            function = self.q(slot) - self.base
-            try:
-                type_id = self._run_getter(function, self.PLATFORM_WINDOWS)
-            except self.Fail:
-                # Platform-dependent native getters are not safe generic Content/0
-                # mappings. The reference extractor records those separately for
-                # shader namespaces; the repair resolver deliberately skips them.
-                continue
-            if type_id:
-                output[path] = type_id
+                function = fstart(site)
+                if function is None:
+                    continue
+                strings: list[str] = []
+                text_targets: list[int] = []
+                for ins in self.md.disasm(self.img[function:site], function):
+                    target = self._rip_lea(ins)
+                    if target is None:
+                        continue
+                    section = self._section_of(target)
+                    if section == ".text":
+                        text_targets.append(target)
+                    elif section == ".rdata":
+                        value = self._string_at(target)
+                        if value:
+                            strings.append(value)
+
+                package = next((value for value in strings[1:] if value.startswith("/")), None)
+                if not strings or not package or not text_targets:
+                    continue
+                path = package + strings[0]
+                factory = text_targets[-1]
+                if factory not in self._factory_vtables:
+                    self._factory_vtables[factory] = self._vtable_of(factory)
+                vtable = self._factory_vtables[factory]
+                if vtable is None:
+                    continue
+                slot = vtable + 8 * self.TYPE_SLOT
+                if slot + 8 > len(self.img):
+                    continue
+                function = self.q(slot) - self.base
+                try:
+                    type_id = self._run_getter(function, self.PLATFORM_WINDOWS)
+                except self.Fail:
+                    # Platform-dependent native getters are not safe generic Content/0
+                    # mappings. The reference extractor records those separately for
+                    # shader namespaces; the repair resolver deliberately skips them.
+                    continue
+                if type_id:
+                    output[path] = type_id
+        finally:
+            progress.finish()
+
         return output
 
     def extract(self) -> ExeTypeTables:
@@ -1454,7 +1486,18 @@ def _type_cache_key(exe_path: Path) -> str:
             revision = "missing"
         digest.update(f"{dependency}={revision}\0".encode("utf-8"))
     with exe_path.open("rb") as source:
-        digest.update(hashlib.file_digest(source, "sha256").digest())
+        size = os.fstat(source.fileno()).st_size
+        progress = DownloadProgress(exe_path.name, size, label="Fingerprinting EXE", show_after=0.15)
+        file_hash = hashlib.sha256()
+        buffer = bytearray(1024 * 1024)
+        view = memoryview(buffer)
+        try:
+            while count := source.readinto(buffer):
+                file_hash.update(view[:count])
+                progress.update(count)
+        finally:
+            progress.finish()
+        digest.update(file_hash.digest())
     return digest.hexdigest()
 
 def _read_type_cache(path: Path, key: str) -> ExeTypeTables:
@@ -1956,7 +1999,7 @@ def local_path(root: Path, name: str) -> Path:
     )
 
 def bundled_oodle_path() -> Path:
-    return Path(__file__).resolve().parent / OODLE_DLL_NAME
+    return _io_path(_io_path(Path(__file__)).resolve()).parent / OODLE_DLL_NAME
 
 class Oodle:
     def __init__(self, *, parallel: bool = False):
@@ -2797,8 +2840,13 @@ def _stage_manifest_evidence(content_root: Path) -> tuple[tempfile.TemporaryDire
             if paths:
                 _require_free_space(staged_root, sum(path.stat().st_size for path in paths),
                                     "temporary manifest staging")
-                for path in paths:
-                    shutil.copy2(path, staged_directory / path.name)
+                progress = ActivityProgress("Staging manifests", len(paths))
+                try:
+                    for index, path in enumerate(paths, 1):
+                        shutil.copy2(path, staged_directory / path.name)
+                        progress.update(index, detail=path.name)
+                finally:
+                    progress.finish()
     except BaseException:
         staging.cleanup()
         raise
@@ -3359,7 +3407,9 @@ def read_cache_entry_raw(entry: CacheEntry) -> bytes:
 def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
     return _decode_cache_entry(entry, read_cache_entry_raw(entry), oodle)
 
-def _decode_cache_entry(entry: CacheEntry, raw: bytes, oodle: Oodle) -> bytes:
+def _decode_cache_entry(
+    entry: CacheEntry, raw: bytes, oodle: Oodle, *, progress_name: str | None = None,
+) -> bytes:
     if len(raw) != entry.compressed_len:
         raise RepairError("Cache.Windows raw entry length mismatch.")
     if entry.compressed_len == entry.length:
@@ -3368,49 +3418,57 @@ def _decode_cache_entry(entry: CacheEntry, raw: bytes, oodle: Oodle) -> bytes:
     output = bytearray()
     pos = 0
 
-    while len(output) < entry.length:
-        compressed_len, decompressed_len = _warframe_block_lens(raw, pos)
+    progress = (DownloadProgress(progress_name, entry.length, label="Decompressing", show_after=0.15)
+                if progress_name is not None and entry.length >= VERIFY_PROGRESS_MIN_BYTES else None)
+    try:
+        while len(output) < entry.length:
+            compressed_len, decompressed_len = _warframe_block_lens(raw, pos)
 
-        if compressed_len == 0 and decompressed_len == 0:
-            # An unframed entry may be one block; never restart an entry after
-            # consuming a valid frame.
-            if pos != 0:
-                raise RepairError("Truncated or invalid subsequent Cache.Windows block header.")
-            compressed_len = entry.compressed_len
-            decompressed_len = entry.length
-            block_start = 0
-            pos = len(raw)
-        else:
-            block_start = pos + 8
-            block_end = block_start + compressed_len
-            if block_end > len(raw):
-                raise RepairError("Truncated Cache.Windows compressed block.")
-            pos = block_end
+            if compressed_len == 0 and decompressed_len == 0:
+                # An unframed entry may be one block; never restart an entry after
+                # consuming a valid frame.
+                if pos != 0:
+                    raise RepairError("Truncated or invalid subsequent Cache.Windows block header.")
+                compressed_len = entry.compressed_len
+                decompressed_len = entry.length
+                block_start = 0
+                pos = len(raw)
+            else:
+                block_start = pos + 8
+                block_end = block_start + compressed_len
+                if block_end > len(raw):
+                    raise RepairError("Truncated Cache.Windows compressed block.")
+                pos = block_end
 
-        if decompressed_len <= 0 or decompressed_len > entry.length - len(output):
-            raise RepairError("Invalid Cache.Windows decompressed block length.")
-        block = raw[block_start:block_start + compressed_len]
-        if not block:
-            raise RepairError("Empty Cache.Windows compressed block.")
+            if decompressed_len <= 0 or decompressed_len > entry.length - len(output):
+                raise RepairError("Invalid Cache.Windows decompressed block length.")
+            block = raw[block_start:block_start + compressed_len]
+            if not block:
+                raise RepairError("Empty Cache.Windows compressed block.")
 
-        # Equal framed block sizes mean the block is stored raw.
-        if compressed_len == decompressed_len:
-            decompressed = bytes(block)
-        elif block[0] == 0x8C:
-            decompressed = oodle.decompress(block, decompressed_len)
-        else:
-            raise RepairError(
-                f"Unsupported Cache.Windows compression format for {entry.logical_path}: "
-                f"compressed block starts with 0x{block[0]:02X}; "
-                "the tested modern format is raw/stored or Oodle (0x8C)."
-            )
+            # Equal framed block sizes mean the block is stored raw.
+            if compressed_len == decompressed_len:
+                decompressed = bytes(block)
+            elif block[0] == 0x8C:
+                decompressed = oodle.decompress(block, decompressed_len)
+            else:
+                raise RepairError(
+                    f"Unsupported Cache.Windows compression format for {entry.logical_path}: "
+                    f"compressed block starts with 0x{block[0]:02X}; "
+                    "the tested modern format is raw/stored or Oodle (0x8C)."
+                )
 
-        if len(decompressed) != decompressed_len:
-            raise RepairError("Cache.Windows block decompressed length mismatch.")
-        output.extend(decompressed)
+            if len(decompressed) != decompressed_len:
+                raise RepairError("Cache.Windows block decompressed length mismatch.")
+            output.extend(decompressed)
+            if progress is not None:
+                progress.update(decompressed_len)
 
-        if compressed_len == entry.compressed_len and block_start == 0:
-            break
+            if compressed_len == entry.compressed_len and block_start == 0:
+                break
+    finally:
+        if progress is not None:
+            progress.finish()
 
     if len(output) != entry.length:
         raise RepairError(
@@ -3552,20 +3610,33 @@ def base_toc_fingerprint(cache_dir: Path) -> str:
         raise RepairError(f"No base H TOCs to fingerprint: {cache_dir}")
     digest = hashlib.sha256()
     digest.update(b"WFPR H.TOC fingerprint v1\0")
-    for path in toc_files:
-        try:
-            size = path.stat().st_size
+    try:
+        sizes = [(path, path.stat().st_size) for path in toc_files]
+    except OSError as exc:
+        raise RepairError(f"Could not inspect original-base TOCs: {exc}") from exc
+    progress = DownloadProgress("H.TOC files", sum(size for _, size in sizes),
+                                label="Fingerprinting base", show_after=0.15)
+    buffer = bytearray(1024 * 1024)
+    view = memoryview(buffer)
+    try:
+        for path, size in sizes:
             name = path.name.encode("utf-8")
             digest.update(struct.pack("<I", len(name)))
             digest.update(name)
             digest.update(struct.pack("<Q", size))
-            with path.open("rb") as source:
-                while chunk := source.read(1024 * 1024):
-                    digest.update(chunk)
-        except OSError as exc:
-            raise RepairError(
-                f"Could not fingerprint original-base TOC {path}: {exc}"
-            ) from exc
+            read = 0
+            try:
+                with path.open("rb") as source:
+                    while count := source.readinto(buffer):
+                        digest.update(view[:count])
+                        read += count
+                        progress.update(count)
+                if read != size:
+                    raise RepairError(f"Original-base TOC changed size while fingerprinting: {path}")
+            except OSError as exc:
+                raise RepairError(f"Could not fingerprint original-base TOC {path}: {exc}") from exc
+    finally:
+        progress.finish()
     return digest.hexdigest()
 
 class BaseHeaderCache:
@@ -3842,12 +3913,19 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
     tocs = _base_h_toc_files(cache_dir)
     if not tocs:
         raise RepairError(f"No H TOCs found in {cache_dir}.")
-    matches = [
-        entry
-        for toc in tocs
-        for entry in iter_toc_entries(toc)
-        if entry.logical_path.casefold() == "/packages.bin"
-    ]
+    matches: list[CacheEntry] = []
+    progress = ActivityProgress("Scanning Packages")
+    scanned = 0
+    try:
+        for toc in tocs:
+            for entry in iter_toc_entries(toc):
+                scanned += 1
+                if entry.logical_path.casefold() == "/packages.bin":
+                    matches.append(entry)
+                if scanned % 2048 == 0:
+                    progress.update(scanned, detail=toc.name)
+    finally:
+        progress.finish()
     if not matches:
         raise RepairError(f"No root Packages.bin entry found in {cache_dir} H TOCs.")
     if len(matches) != 1:
@@ -3856,7 +3934,8 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
             + "; ".join(entry.cache_path.name for entry in matches)
         )
     entry = matches[0]
-    return entry, decompress_cache_entry(entry, oodle)
+    return entry, _decode_cache_entry(entry, read_cache_entry_raw(entry), oodle,
+                                     progress_name="Packages.bin")
 
 def _write_research_export(
     path: Path, size: int, chunks: Iterable[bytes | memoryview], *,
@@ -4037,6 +4116,8 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                 b_hashes[name].add(digest)
                 if self_hash:
                     b_verified_hashes[name].add(digest)
+        except InsufficientDiskSpaceError:
+            raise
         except RepairError as exc:
             report.append(f"  Manifest diagnostic unavailable: {exc}")
 
@@ -4106,14 +4187,13 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         failure("Cache.Windows", exc)
         tocs = []
 
-    for toc in tocs:
-        matched = False
+    for toc_index, toc in enumerate(tocs, 1):
         count = 0
-        # At most one small stored and one small compressed ordinary asset per
-        # archive. No payload reads are needed for selecting the samples.
         selected: dict[str, CacheEntry] = {}
+        matched: list[tuple[CacheEntry, Path]] = []
         is_header = toc.name[0].casefold() == "h"
         toc_data = None
+        scan = ActivityProgress("Scanning metadata", show_after=0.15)
         try:
             toc_data = toc.read_bytes()
             if len(toc_data) >= 8:
@@ -4121,25 +4201,13 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                 report.append(f"TOC {toc.name}; magic 0x{magic:08X}; version {version}; {len(toc_data):,} bytes")
             for index, entry in enumerate(_iter_toc_entries(toc, toc_data)):
                 count += 1
+                if count % 2048 == 0:
+                    scan.update(count, detail=toc.name, extra=f"{toc_index}/{len(tocs)} TOCs")
                 parent, _, name = entry.logical_path.rpartition("/")
                 if parent.casefold() in {"", "/cache.windows"} and (
                     name.casefold() in _CACHE_METADATA_NAMES or _is_research_manifest(name)
                 ):
-                    matched = True
-                    relative = Path("cached") / toc.stem / str(index) / name
-                    source = entry_source(entry)
-                    try:
-                        raw = read_cache_entry_raw(entry)
-                        try:
-                            data = _decode_cache_entry(entry, raw, oodle)
-                        except RepairError:
-                            # Retain exact compressed bytes if a new codec or
-                            # framing change prevents extraction.
-                            save(relative.with_suffix(relative.suffix + ".raw"), source, raw)
-                            raise
-                        save_metadata(relative, source, data, packages_header=is_header)
-                    except (OSError, RepairError) as exc:
-                        failure(source, exc)
+                    matched.append((entry, Path("cached") / toc.stem / str(index) / name))
                     continue
                 if len(selected) == 2:
                     continue
@@ -4149,49 +4217,85 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                     kind = "stored" if entry.compressed_len == entry.length else "compressed"
                     selected.setdefault(kind, entry)
         except (OSError, RepairError) as exc:
+            scan.finish()
             failure(toc.name, exc)
             if toc_data is not None and not matched:
                 try:
                     save(Path("tocs") / (toc.name + ".prefix"), toc.name, toc_data[:4096])
                 except (OSError, RepairError) as save_error:
                     failure(toc.name, save_error)
+        finally:
+            scan.finish()
         report.append(f"TOC {toc.name}; {count:,} live entries scanned")
         if matched and toc_data is not None:
             try:
                 save(Path("tocs") / toc.name, toc.name, toc_data)
             except (OSError, RepairError) as exc:
                 failure(toc.name, exc)
+        del toc_data
 
-        for kind, entry in sorted(selected.items(), key=lambda item: item[1].offset):
-            source = entry_source(entry)
-            prefix = Path("samples") / toc.stem / kind
-            try:
-                raw = read_cache_entry_raw(entry)
-                save(prefix.with_suffix(".raw"), source, raw)
-                samples += 1
-            except (OSError, RepairError) as exc:
-                failure(source, exc)
-                continue
-            try:
-                data = _decode_cache_entry(entry, raw, oodle)
-            except RepairError as exc:
-                sample_notes += 1
-                report.append(f"Sample decode unavailable: {source}; {exc}")
-                continue
-            try:
-                if raw != data:
-                    save(prefix.with_suffix(".bin"), source, data)
-                if is_header:
+        # No need to open a backing archive without selected entries. Read all
+        # chosen payloads through one handle, in physical offset order.
+        tasks = [(entry, relative, True) for entry, relative in matched]
+        tasks.extend((entry, Path("samples") / toc.stem / kind, False)
+                     for kind, entry in selected.items())
+        if not tasks:
+            continue
+        tasks.sort(key=lambda task: task[0].offset)
+        cache_path = toc.with_suffix(".cache")
+        try:
+            with cache_path.open("rb") as archive:
+                cache_size = os.fstat(archive.fileno()).st_size
+                for entry, relative, is_metadata in tasks:
+                    source = entry_source(entry)
                     try:
-                        digest, type_id = parse_common_header(data)
-                    except RepairError:
-                        # Some legitimate service/opaque H payloads have no
-                        # standard type field. That is not an extraction error.
-                        report.append(f"  H sample hash {data[:16].hex()}; type unavailable")
-                    else:
-                        report.append(f"  H sample hash {digest.hex()}; type 0x{type_id:X}")
-            except (OSError, RepairError) as exc:
-                failure(source, exc)
+                        raw = _read_cache_entry_from_stream(entry, archive, cache_size)
+                    except (OSError, RepairError) as exc:
+                        failure(source, exc)
+                        continue
+                    if not is_metadata:
+                        try:
+                            save(relative.with_suffix(".raw"), source, raw)
+                            samples += 1
+                        except (OSError, RepairError) as exc:
+                            failure(source, exc)
+                            continue
+                    try:
+                        data = _decode_cache_entry(entry, raw, oodle,
+                                                   progress_name=relative.name if is_metadata else None)
+                    except RepairError as exc:
+                        if is_metadata:
+                            try:
+                                save(relative.with_suffix(relative.suffix + ".raw"), source, raw)
+                            except (OSError, RepairError) as save_error:
+                                failure(source, save_error)
+                            failure(source, exc)
+                        else:
+                            sample_notes += 1
+                            report.append(f"Sample decode unavailable: {source}; {exc}")
+                        del raw
+                        continue
+                    try:
+                        if is_metadata:
+                            del raw
+                            save_metadata(relative, source, data, packages_header=is_header)
+                        else:
+                            if raw != data:
+                                save(relative.with_suffix(".bin"), source, data)
+                            del raw
+                            if is_header:
+                                try:
+                                    digest, type_id = parse_common_header(data)
+                                except RepairError:
+                                    report.append(f"  H sample hash {data[:16].hex()}; type unavailable")
+                                else:
+                                    report.append(f"  H sample hash {digest.hex()}; type 0x{type_id:X}")
+                    except (OSError, RepairError) as exc:
+                        failure(source, exc)
+                    finally:
+                        del data
+        except OSError as exc:
+            failure(cache_path.name, exc)
 
     # Compare each verified H.Cache independently. Do not select by timestamp
     # or merge contradictory manifests from different installed states.
@@ -4334,42 +4438,51 @@ def _parse_packages_v46_entity_table(
         # a future path contains a high-bit byte.
         return raw.decode("latin1")
 
-    while seen < entity_count:
-        directory = read_text("directory name", max_len=4096)
-        if not directory.startswith("/"):
-            raise RepairError(f"Invalid Packages.bin v46 directory block: {directory!r}.")
+    progress = ActivityProgress("Parsing Packages", entity_count)
+    last_report = 0
+    try:
+        while seen < entity_count:
+            directory = read_text("directory name", max_len=4096)
+            if not directory.startswith("/"):
+                raise RepairError(f"Invalid Packages.bin v46 directory block: {directory!r}.")
 
-        # One byte of per-directory metadata follows the shared directory name.
-        # Do not require it to be 0x01: the U44.0.1 file contains 0x00 in later
-        # blocks, and the reference decoder simply advances over this byte.
-        require(1, "directory block metadata")
-        offset += 1
+            # One byte of per-directory metadata follows the shared directory name.
+            # Do not require it to be 0x01: the U44.0.1 file contains 0x00 in later
+            # blocks, and the reference decoder simply advances over this byte.
+            require(1, "directory block metadata")
+            offset += 1
 
-        type_count = read_u32("directory entity count")
-        remaining = entity_count - seen
-        if not 1 <= type_count <= remaining:
-            raise RepairError(
-                f"Unreasonable Packages.bin v46 directory entity count {type_count}; "
-                f"{remaining} entity/ies remain."
-            )
-        directory_blocks += 1
+            type_count = read_u32("directory entity count")
+            remaining = entity_count - seen
+            if not 1 <= type_count <= remaining:
+                raise RepairError(
+                    f"Unreasonable Packages.bin v46 directory entity count {type_count}; "
+                    f"{remaining} entity/ies remain."
+                )
+            directory_blocks += 1
 
-        for _ in range(type_count):
-            filename = read_text("file name")
-            require(3, "entity metadata")
-            offset += 3
-            base = read_text("parent type")
+            for _ in range(type_count):
+                filename = read_text("file name")
+                require(3, "entity metadata")
+                offset += 3
+                base = read_text("parent type")
 
-            if collect_parents:
-                full_path = directory + filename
-                if not base:
-                    parent = ""
-                elif base.startswith("/"):
-                    parent = base
-                else:
-                    parent = directory + base
-                parents[full_path] = parent
-            seen += 1
+                if collect_parents:
+                    full_path = directory + filename
+                    if not base:
+                        parent = ""
+                    elif base.startswith("/"):
+                        parent = base
+                    else:
+                        parent = directory + base
+                    parents[full_path] = parent
+                seen += 1
+
+            if seen - last_report >= 2048:
+                progress.update(seen)
+                last_report = seen
+    finally:
+        progress.finish()
 
     if seen != entity_count:
         raise RepairError(
@@ -4657,6 +4770,9 @@ def _load_packages_parent_index(
                     )
                     continue
                 integrity_valid.append((path, int(match.group("type"), 16), header))
+                if len(integrity_valid) == 2:
+                    # Two integrity-valid candidates already prove ambiguity.
+                    break
             except (OSError, RepairError, ValueError) as exc:
                 errors.append(f"{path.name}: {exc}")
     finally:
@@ -4666,9 +4782,7 @@ def _load_packages_parent_index(
     # Packages payload. Otherwise a stale v46 object could silently win merely
     # because the current build's v47+ object is intentionally unsupported.
     if len(integrity_valid) > 1:
-        names = "; ".join(path.name for path, _type_id, _header in integrity_valid[:3])
-        if len(integrity_valid) > 3:
-            names += f"; ... {len(integrity_valid) - 3} more"
+        names = "; ".join(path.name for path, _type_id, _header in integrity_valid)
         raise PackagesAmbiguityError(
             "Multiple integrity-valid captured Packages.bin objects were found; "
             "remove stale objects so the target build is unambiguous: " + names
@@ -4681,6 +4795,7 @@ def _load_packages_parent_index(
         raise RepairError(f"Could not validate any captured Packages.bin object: {detail}")
 
     path, type_id, header = integrity_valid[0]
+    del integrity_valid, data
     try:
         index = _read_packages_parent_index(header)
     except UnsupportedPackagesVersionError:
@@ -5343,7 +5458,7 @@ def repair_planned_manifest_downloads(
 def prepare_openwf_404s(
     requested_log: Path,
 ) -> tuple[Path, list[str], int, bool]:
-    log_path = requested_log.expanduser()
+    log_path = _io_path(requested_log.expanduser())
     if not log_path.is_file():
         raise RepairError(f"OpenWF trace log is not a file: {log_path}")
     log_path = _io_path(_io_path(log_path).resolve())

@@ -408,6 +408,26 @@ class ResearchMetadataTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 repair.dump_research_metadata(root, output)
 
+    def test_metadata_archive_reads_are_offset_ordered_and_reuse_handle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "Cache.Windows"
+            cache.mkdir()
+            (cache / "H.Misc.cache").write_bytes(b"firstsecond")
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(5, 1, 6, 6, 0, 0, b"Languages.bin")
+            toc += repair.TOC_ENTRY.pack(0, 1, 5, 5, 0, 0, b"Dependancies.bin")
+            (cache / "H.Misc.toc").write_bytes(toc)
+            output = root / "research"
+            with patch.object(repair, "_read_cache_entry_from_stream",
+                              wraps=repair._read_cache_entry_from_stream) as read, redirect_stdout(io.StringIO()):
+                self.assertEqual(repair.dump_research_metadata(root, output), 0)
+            calls = read.call_args_list
+            self.assertEqual([call.args[0].offset for call in calls], [0, 5])
+            self.assertIs(calls[0].args[1], calls[1].args[1])
+            self.assertEqual((output / "cached/H.Misc/0/Languages.bin").read_bytes(), b"second")
+            self.assertEqual((output / "cached/H.Misc/1/Dependancies.bin").read_bytes(), b"first")
+
     def test_missing_cdn_metadata_is_reported_without_failing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1985,9 +2005,12 @@ class FilesystemDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = repair._io_path(Path(temp))
             path = root.joinpath(*(["a" * 60] * 5), "object.bin")
-            repair.atomic_write(path, b"long")
-            self.assertGreater(len(str(path)), 260)
-            self.assertEqual(path.read_bytes(), b"long")
+            try:
+                repair.atomic_write(path, b"long")
+                self.assertGreater(len(str(path)), 260)
+                self.assertEqual(path.read_bytes(), b"long")
+            finally:
+                repair.shutil.rmtree(root / ("a" * 60), ignore_errors=True)
 
     def test_research_export_checks_space_and_preserves_existing_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2025,6 +2048,16 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                 size, digest = repair._export_loose_file(source, target)
             self.assertEqual((size, digest), (len(data), repair.hashlib.sha256(data).hexdigest()))
             self.assertEqual(target.read_bytes(), data)
+
+    def test_activity_progress_skips_throttled_formatting(self):
+        with patch.object(repair.sys, "stdout", FakeTTY()):
+            progress = repair.ActivityProgress("Scanning", 100)
+            with patch.object(progress.line, "ready", return_value=False), patch.object(
+                repair.shutil, "get_terminal_size"
+            ) as width:
+                progress.update(12)
+                width.assert_not_called()
+            self.assertEqual(progress.current, 12)
 
     def test_planned_disk_shortage_warns_without_blocking(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(

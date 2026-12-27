@@ -2639,3 +2639,9 @@ exports fail per file when space is insufficient, keep completed exports, and le
 reserve space for the report. Exclusive creation prevents overwriting earlier dumps.
 The temporary stripped-manifest directory has a separate space check. Loose metadata
 that does not require full parsing is streamed and hashed during its single copy.
+
+Research TOCs are scanned before reading selected payloads. One backing handle
+per archive is reused in offset order, and TOC bytes are released before decoding.
+Fingerprinting reads through a reusable buffer. Progress is byte-based when the
+size is known and count-based when the scan has no reliable denominator; it is
+cleared before nested operations use the same console renderer.
