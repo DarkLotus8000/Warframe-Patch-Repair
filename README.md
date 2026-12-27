@@ -47,7 +47,7 @@ The script attempts to recover missing target manifests and assets. Unverified m
 | `--base-fingerprint <SHA256>` | Require a matching original-base TOC fingerprint. |
 | `--type-cache <directory>` | Cache executable type analysis for repeated runs. |
 | `--parallel-oodle` | Experimental concurrent Oodle decompression. |
-| `-w <N>`, `--download-workers <N>` | Download workers (1–16; default 2). |
+| `-w <N>`, `--download-workers <N>`, `--download-threads <N>` | Download threads (1–1024; default 2). |
 
 `--no-stripped` and `--only-stripped` are mutually exclusive. `--stripped-output` requires `--only-stripped` and a new directory. Extraction modes do not accept repair arguments. `--patch-types-only` does not accept a base or section filters.
 
@@ -62,7 +62,7 @@ py warframe_patch_repair.py <patch> <base> -w 4
 py warframe_patch_repair.py <patch> --patch-types-only
 ```
 
-Higher worker counts may increase memory usage. Concurrent Oodle decoding is experimental and disabled by default.
+Higher worker counts can consume substantially more RAM and may reduce throughput. Concurrent Oodle decoding is experimental and disabled by default.
 
 ### Original-base fingerprint
 

@@ -1128,8 +1128,9 @@ semantics are established.
 - Reuse one thread-local easy handle per worker; resetting it preserves libcurl
   connection/DNS/session caches. Reset after each transfer to release callback
   references to response buffers. Default 2 workers (observed aggressive PC updater
-  pool); `-w 1` sequential, up to 16. At most 2× worker count pending futures.
-  Independent workers may each hold one response plus decode buffers.
+  pool); `-w 1` sequential, up to 1024. At most 2× active worker count pending futures.
+  Independent workers may each hold one response plus decode buffers. A thread-start
+  failure cancels queued/running work and reports the need for a lower worker count.
 - Oodle DLL initialization is synchronized; decompression serialized by default.
   Experimental `--parallel-oodle` permits independent calls from existing workers,
   not extra pools. Base disk reads stay ordered.

@@ -13,7 +13,7 @@ import threading
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -2451,6 +2451,72 @@ class DownloadPlanningTests(unittest.TestCase):
 
         self.assertEqual(runner.call_args.kwargs["download_workers"], 4)
 
+    def test_download_worker_aliases_and_boundaries(self) -> None:
+        for option in ("-w", "--download-workers", "--download-threads"):
+            for value in (1, 2, 1024):
+                argv = ["warframe_patch_repair.py", "patch", "base", option, str(value)]
+                with self.subTest(option=option, value=value), patch.object(
+                    repair.sys, "argv", argv
+                ), patch.object(repair, "run", return_value=0) as runner:
+                    self.assertEqual(repair.main(), 0)
+                    self.assertEqual(runner.call_args.kwargs["download_workers"], value)
+
+        with patch.object(repair.sys, "argv", ["warframe_patch_repair.py", "patch", "base"]), \
+                patch.object(repair, "run", return_value=0) as runner:
+            self.assertEqual(repair.main(), 0)
+            self.assertEqual(runner.call_args.kwargs["download_workers"], 2)
+
+    def test_download_worker_invalid_values_fail_before_repair(self) -> None:
+        for value in ("0", "-1", "1025", "abc", "2.5"):
+            argv = ["warframe_patch_repair.py", "patch", "base", "--download-threads", value]
+            with self.subTest(value=value), patch.object(repair.sys, "argv", argv), \
+                    patch.object(repair, "run") as runner, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exc:
+                    repair.main()
+                self.assertEqual(exc.exception.code, 2)
+                runner.assert_not_called()
+
+        for value in (0, -1, 1025, "2", 2.0, True, None):
+            with self.subTest(direct=value), self.assertRaisesRegex(repair.RepairError, "integer"):
+                repair.run(Path("patch"), Path("base"), download_workers=value)
+
+    def test_large_worker_limit_does_not_create_more_threads_than_assets(self) -> None:
+        assets = [
+            repair.ManifestAsset("0", "packed", f"/Asset{i}.bin", bytes([i]) * 16, 1)
+            for i in range(3)
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            repair, "ThreadPoolExecutor", wraps=repair.ThreadPoolExecutor
+        ) as executor, patch.object(
+            repair, "repair_manifest_asset", return_value=("downloaded", "CDN", "asset", 200)
+        ), redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            results = repair.repair_planned_manifest_downloads(
+                assets, content_root=root, source_content_root=root, oodle=object(),
+                resolver=repair.TypeResolver(None, None, None), label="Completion",
+                base_type_hints={}, base_group_type_hints={}, openwf_hints={},
+                overall_progress=repair.OverallDownloadProgress(3, 3), workers=1024,
+            )
+        self.assertEqual(len(results), 3)
+        self.assertEqual(executor.call_args.kwargs["max_workers"], 3)
+
+    def test_worker_creation_failure_reports_lower_worker_count(self) -> None:
+        assets = [
+            repair.ManifestAsset("0", "packed", f"/Asset{i}.bin", bytes([i]) * 16, 1)
+            for i in range(3)
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            repair.ThreadPoolExecutor, "submit", side_effect=RuntimeError("can't start new thread")
+        ), redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            with self.assertRaisesRegex(repair.RepairError, "Try a lower"):
+                repair.repair_planned_manifest_downloads(
+                    assets, content_root=root, source_content_root=root, oodle=object(),
+                    resolver=repair.TypeResolver(None, None, None), label="Completion",
+                    base_type_hints={}, base_group_type_hints={}, openwf_hints={},
+                    overall_progress=repair.OverallDownloadProgress(3, 3), workers=1024,
+                )
+
     def test_parallel_manifest_downloads_use_two_workers(self) -> None:
         assets = [
             repair.ManifestAsset(
@@ -2579,6 +2645,29 @@ class DownloadPlanningTests(unittest.TestCase):
             line.render("abc", "abc", force=True)
 
         self.assertEqual(stream.getvalue(), "\rabcdefghij\rabc       " + "\b" * 7)
+
+    def test_aggregate_progress_matches_active_bytes_across_retries(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            progress = repair.OverallDownloadProgress(2048, 1024)
+            for thread_id in range(1024):
+                with patch.object(repair.threading, "get_ident", return_value=thread_id):
+                    progress.start_attempt(2)
+                    progress.update(1)
+            self.assertEqual(progress.wire_bytes - progress._settled_wire_bytes, 1024)
+            for thread_id in range(1024):
+                with patch.object(repair.threading, "get_ident", return_value=thread_id):
+                    if thread_id % 3 == 0:
+                        progress.rollback_attempt()
+                    elif thread_id % 3 == 1:
+                        progress.start_attempt(2)
+                        progress.update(2)
+                        progress.commit_attempt(2)
+                    else:
+                        progress.update(1)
+                    self.assertEqual(
+                        progress.wire_bytes - progress._settled_wire_bytes,
+                        sum(received for _, received in progress._active.values()),
+                    )
 
     def test_overall_download_progress_tracks_two_active_workers(self) -> None:
         output = FakeTTY()

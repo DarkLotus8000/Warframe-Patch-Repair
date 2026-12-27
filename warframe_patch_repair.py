@@ -63,7 +63,7 @@ MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
 DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
 DEFAULT_DOWNLOAD_WORKERS = 2
-MAX_DOWNLOAD_WORKERS = 16
+MAX_DOWNLOAD_WORKERS = 1024
 VERIFY_PROGRESS_MIN_BYTES = 16 * 1024 * 1024
 DISK_LOW_WARNING_BYTES = 1 * 1024 * 1024 * 1024
 DISK_SAFETY_HEADROOM_BYTES = 64 * 1024 * 1024
@@ -653,6 +653,7 @@ class OverallDownloadProgress:
         self.completed = 0
         self.files_completed = 0
         self.wire_bytes = 0
+        self._settled_wire_bytes = 0
         self._active: dict[int, tuple[int, int]] = {}
         self._lock = threading.RLock()
         now = time.monotonic()
@@ -679,8 +680,7 @@ class OverallDownloadProgress:
             return
         now = time.monotonic()
         speed = self._speed(now)
-        active_bytes = sum(active for _planned, active in self._active.values())
-        current = self.completed + active_bytes
+        current = self.completed + self.wire_bytes - self._settled_wire_bytes
         if self.total:
             current = min(self.total, current)
             percent = min(100.0, current * 100.0 / self.total)
@@ -737,7 +737,11 @@ class OverallDownloadProgress:
 
     def start_attempt(self, planned_size: int | None) -> None:
         with self._lock:
-            self._active[threading.get_ident()] = (
+            thread_id = threading.get_ident()
+            previous = self._active.get(thread_id)
+            if previous is not None:
+                self._settled_wire_bytes += previous[1]
+            self._active[thread_id] = (
                 max(0, int(planned_size or 0)),
                 0,
             )
@@ -760,7 +764,8 @@ class OverallDownloadProgress:
             active = self._active.pop(threading.get_ident(), None)
             if active is None:
                 return
-            planned_size, _current = active
+            planned_size, received = active
+            self._settled_wire_bytes += received
             actual_size = max(0, int(actual_size))
             if planned_size != actual_size:
                 self.total = max(0, self.total + actual_size - planned_size)
@@ -770,8 +775,10 @@ class OverallDownloadProgress:
 
     def rollback_attempt(self) -> None:
         with self._lock:
-            if self._active.pop(threading.get_ident(), None) is None:
+            active = self._active.pop(threading.get_ident(), None)
+            if active is None:
                 return
+            self._settled_wire_bytes += active[1]
             self._render(force=True)
 
     @contextmanager
@@ -865,6 +872,10 @@ PACKAGES_OBJECT_RE = re.compile(
 )
 class RepairError(RuntimeError):
     pass
+
+def _validate_download_workers(workers: int) -> None:
+    if type(workers) is not int or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
+        raise RepairError(f"Download workers must be between 1 and {MAX_DOWNLOAD_WORKERS} (integer).")
 
 class InsufficientDiskSpaceError(RepairError):
     pass
@@ -5424,6 +5435,8 @@ def repair_planned_manifest_downloads(
     overall_progress: OverallDownloadProgress,
     workers: int,
 ) -> dict[ManifestAssetKey, ManifestRepairResult]:
+    _validate_download_workers(workers)
+    workers = min(workers, len(assets))
     ordered_assets = sorted(
         assets,
         key=lambda asset: (
@@ -5476,17 +5489,28 @@ def repair_planned_manifest_downloads(
         ManifestRepairResult,
     ] = {}
     with ThreadPoolExecutor(
-        max_workers=min(workers, len(assets)),
+        max_workers=workers,
         thread_name_prefix="WFPR-CDN",
     ) as executor:
         futures = {}
         remaining = iter(enumerate(ordered_assets))
+
+        def submit(index: int, asset: ManifestAsset) -> None:
+            try:
+                future = executor.submit(repair_one, asset)
+            except RuntimeError as exc:
+                raise RepairError(
+                    f"Could not schedule downloads with {workers} workers: {exc}. "
+                    "Try a lower -w/--download-workers value."
+                ) from exc
+            futures[future] = index
+
         try:
             # Keep only a small bounded queue of futures, even for very large
             # patches. Results are still printed in deterministic path order.
             for _ in range(min(len(ordered_assets), workers * 2)):
                 index, asset = next(remaining)
-                futures[executor.submit(repair_one, asset)] = index
+                submit(index, asset)
             completed: dict[int, ManifestRepairResult] = {}
             next_to_report = 0
             while futures:
@@ -5510,7 +5534,7 @@ def repair_planned_manifest_downloads(
                     if item is None:
                         break
                     index, asset = item
-                    futures[executor.submit(repair_one, asset)] = index
+                    submit(index, asset)
         except BaseException:
             cancel_event.set()
             for future in futures:
@@ -5726,10 +5750,7 @@ def run(
         raise RepairError("Base path is required for repair.")
     if stripped_output is not None and section_mode != "only-stripped":
         raise RepairError("Custom stripped output requires only-stripped mode.")
-    if not 1 <= download_workers <= MAX_DOWNLOAD_WORKERS:
-        raise RepairError(
-            f"Download workers must be between 1 and {MAX_DOWNLOAD_WORKERS}."
-        )
+    _validate_download_workers(download_workers)
     target_root = _io_path(target_root)
     if not target_root.exists():
         raise RepairError(f"Target path does not exist: {target_root}")
@@ -6403,6 +6424,7 @@ def main() -> int:
     parser.add_argument(
         "-w",
         "--download-workers",
+        "--download-threads",
         type=int,
         default=DEFAULT_DOWNLOAD_WORKERS,
         metavar="N",
@@ -6415,6 +6437,10 @@ def main() -> int:
 
     try:
         args = parser.parse_args()
+        try:
+            _validate_download_workers(args.download_workers)
+        except RepairError as exc:
+            parser.error(str(exc))
 
         if args.extract_metadata is not None or args.extract_packages is not None:
             if (
@@ -6435,10 +6461,6 @@ def main() -> int:
             parser.error("manifest section filters cannot be combined with --patch-types-only")
         if args.stripped_output is not None and not args.only_stripped:
             parser.error("--stripped-output requires --only-stripped")
-        if not 1 <= args.download_workers <= MAX_DOWNLOAD_WORKERS:
-            parser.error(
-                f"-w/--download-workers must be between 1 and {MAX_DOWNLOAD_WORKERS}"
-            )
         if not args.patch_types_only and args.base is None:
             parser.error("base path is required for repair")
         if args.base_fingerprint is not None:
