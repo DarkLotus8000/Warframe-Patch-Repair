@@ -2533,6 +2533,37 @@ class DownloadPlanningTests(unittest.TestCase):
             with self.subTest(direct=value), self.assertRaisesRegex(repair.RepairError, "integer"):
                 repair.run(Path("patch"), Path("base"), download_workers=value)
 
+    def test_cli_errors_use_red_error_prefix(self) -> None:
+        prefix = f"{repair.ANSI_RED}ERROR:{repair.ANSI_RESET}"
+        for option, value in (("--download-workers", "abc"),
+                              ("--download-workers", "0"),
+                              ("--unknown-option", "1")):
+            argv = ["warframe_patch_repair.py", "patch", "base", option, value]
+            with self.subTest(option=option, value=value), \
+                    patch.object(repair.sys, "argv", argv), \
+                    patch.object(repair, "_enable_console_colors", return_value=True), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as exc:
+                    repair.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(prefix, stderr.getvalue())
+
+        for error, message in ((repair.RepairError("invalid input"), "invalid input"),
+                               (ValueError("unexpected failure"), "ValueError: unexpected failure")):
+            argv = ["warframe_patch_repair.py", "patch", "base"]
+            with self.subTest(error=error), patch.object(repair.sys, "argv", argv), \
+                    patch.object(repair, "run", side_effect=error), \
+                    patch.object(repair, "_enable_console_colors", return_value=True), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(repair.main(), 1)
+                self.assertEqual(stderr.getvalue(), f"{prefix} {message}\n")
+
+    def test_cli_unexpected_setup_error_uses_error_formatter(self) -> None:
+        with patch.object(repair, "_main", side_effect=RuntimeError("setup failed")), \
+                redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(repair.main(), 1)
+            self.assertEqual(stderr.getvalue(), "ERROR: RuntimeError: setup failed\n")
+
     def test_large_worker_limit_does_not_create_more_threads_than_assets(self) -> None:
         assets = [
             repair.ManifestAsset("0", "packed", f"/Asset{i}.bin", bytes([i]) * 16, 1)

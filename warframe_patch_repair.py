@@ -6387,6 +6387,19 @@ def run(
     return 0
 
 def main() -> int:
+    try:
+        return _main()
+    except KeyboardInterrupt:
+        print_warning("Interrupted by user.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        # Keep unexpected runtime failures consistent with the normal CLI
+        # diagnostics, without intercepting argparse's SystemExit.
+        print_error(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _main() -> int:
     double_click_style = len(sys.argv) == 1
 
     parser = RepairArgumentParser(
