@@ -758,7 +758,7 @@ u32 @ 24 == 1       # flags
 ```
 
 Only v46 is production-supported; do not broaden the version gate without
-real-build validation.
+real-build validation. Metadata extraction reports seeded compression-buffer sizes, ULEB frame-size totals and minimum flag capacity for research; these are not production parent-index gates.
 
 ## 14.2 Why the locator does not use fixed build offsets
 

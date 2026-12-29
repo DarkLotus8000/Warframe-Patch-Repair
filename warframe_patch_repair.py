@@ -4106,7 +4106,9 @@ def _packages_diagnostics(data: bytes) -> list[str]:
     header_size, version, flags = struct.unpack_from("<III", data, 16)
     lines = [f"Header size: {header_size}; version: {version}; flags: {flags}"]
     try:
-        _, entity_count, table_offset = _locate_packages_seeded(data)
+        _, entity_count, table_offset, _, _ = _parse_packages_seeded(
+            data, collect_parents=False, diagnostics=lines
+        )
     except RepairError as exc:
         lines.append(f"Seeded directory-table diagnostic failed: {exc}")
     else:
@@ -4587,8 +4589,45 @@ def _parse_packages_v46_entity_table(
 
     return parents, directory_blocks, offset
 
+def _packages_compression_diagnostics(
+    sizes: memoryview, flags_length: int, dictionary_length: int,
+    compressed_length: int, entity_count: int,
+) -> list[str]:
+    """Research-only checks; parent resolution does not decode property text."""
+    frames_length = compressed_length - dictionary_length
+    lines = [
+        f"Compression buffers: flags={flags_length:,}; sizes={len(sizes) + 4:,}; "
+        f"dictionary={dictionary_length:,}; frame bytes={frames_length:,}"
+    ]
+    total = count = value = shift = 0
+    for byte in sizes:
+        digit = byte & 0x7F
+        if shift >= 64 or (shift == 63 and digit > 1):
+            lines.append("Frame-size table diagnostic failed: ULEB128 overflow.")
+            return lines
+        value |= digit << shift
+        if byte & 0x80:
+            shift += 7
+            continue
+        total += value
+        count += 1
+        value = shift = 0
+    if shift:
+        lines.append("Frame-size table diagnostic failed: truncated ULEB128.")
+        return lines
+    minimum_flags = (entity_count + count + 7) // 8
+    lines.append(
+        f"Frame-size table: {count:,} frames; {total:,} bytes; "
+        f"{'matches' if total == frames_length else 'does not match'} compressed frame region."
+    )
+    lines.append(
+        f"Compression flags: {flags_length:,} bytes; minimum {minimum_flags:,} "
+        f"for entity/frame flags; {'sufficient' if flags_length >= minimum_flags else 'too short'}."
+    )
+    return lines
+
 def _parse_packages_seeded(
-    data: bytes, *, collect_parents: bool
+    data: bytes, *, collect_parents: bool, diagnostics: list[str] | None = None,
 ) -> tuple[int, int, int, dict[str, str], int]:
     """Locate and validate a v46-style table using LotusLib's calculated padding.
 
@@ -4641,6 +4680,7 @@ def _parse_packages_seeded(
     if sizes_length < 4:
         raise RepairError("Packages.bin compression sizes buffer lacks a dictionary length.")
     dictionary_length = _packages_u32(data, offset, "dictionary length")
+    sizes_offset = offset + 4
     skip(sizes_length, "compression sizes")
 
     padding(0x3FF)
@@ -4654,6 +4694,11 @@ def _parse_packages_seeded(
     entity_count = read_u32("entity count")
     if not 1 <= entity_count <= 10_000_000:
         raise RepairError(f"Unreasonable Packages.bin entity count: {entity_count}.")
+    if diagnostics is not None:
+        diagnostics.extend(_packages_compression_diagnostics(
+            memoryview(data)[sizes_offset:sizes_offset + sizes_length - 4],
+            flags_length, dictionary_length, compressed_length, entity_count,
+        ))
     padding(0xF)
 
     parents, directory_blocks, end_offset = _parse_packages_v46_entity_table(
