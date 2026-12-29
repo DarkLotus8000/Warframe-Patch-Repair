@@ -658,6 +658,20 @@ class ResearchMetadataTests(unittest.TestCase):
             self.assertEqual(repair.main(), 0)
             dump.assert_called_once_with(Path("game"), Path("out"))
 
+    def test_extract_modes_reject_explicit_type_cache_options(self):
+        for mode in ("--extract-metadata", "--extract-packages"):
+            for options in (["--type-cache", "cache"], ["--no-type-cache"]):
+                argv = ["repair", "game", mode, "out", *options]
+                with self.subTest(mode=mode, options=options), patch.object(sys, "argv", argv), \
+                        patch.object(repair, "dump_research_metadata") as metadata, \
+                        patch.object(repair, "dump_packages_from_cache") as packages, \
+                        redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exc:
+                        repair.main()
+                    self.assertEqual(exc.exception.code, 2)
+                    metadata.assert_not_called()
+                    packages.assert_not_called()
+
     def test_extract_modes_reject_explicit_default_worker_count(self):
         for mode in ("--extract-metadata", "--extract-packages"):
             for option in ("-w", "--download-workers", "--download-threads"):
@@ -2604,6 +2618,25 @@ class DownloadPlanningTests(unittest.TestCase):
                 patch.object(repair, "run", return_value=0) as runner:
             self.assertEqual(repair.main(), 0)
             self.assertEqual(runner.call_args.kwargs["download_workers"], 2)
+
+    def test_type_cache_cli_default_override_and_disable(self) -> None:
+        default = Path(repair.__file__).resolve().parent / "TypeCache"
+        self.assertEqual(repair.DEFAULT_TYPE_CACHE, default)
+        for options, expected in (([], default), (["--type-cache", "custom"], Path("custom")),
+                                  (["--no-type-cache"], None)):
+            for mode in (["patch", "base"], ["patch", "--patch-types-only"]):
+                with self.subTest(options=options, mode=mode), \
+                        patch.object(sys, "argv", ["repair", *mode, *options]), \
+                        patch.object(repair, "run", return_value=0) as runner:
+                    self.assertEqual(repair.main(), 0)
+                    self.assertEqual(runner.call_args.kwargs["type_cache"], expected)
+
+        with patch.object(sys, "argv", ["repair", "patch", "base", "--type-cache", "custom", "--no-type-cache"]), \
+                patch.object(repair, "run") as runner, redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exc:
+                repair.main()
+            self.assertEqual(exc.exception.code, 2)
+            runner.assert_not_called()
 
     def test_download_worker_invalid_values_fail_before_repair(self) -> None:
         for value in ("0", "-1", "1025", "abc", "2.5"):
