@@ -4126,6 +4126,85 @@ def _packages_diagnostics(data: bytes) -> list[str]:
         lines.append(f"Version {version} remains unsupported in normal repair pending real-data validation.")
     return lines
 
+def _languages_diagnostics(data: bytes) -> list[str]:
+    """Inventory the documented v44 table without decoding localization text."""
+    if len(data) < 28:
+        return ["Languages.bin diagnostic unavailable: truncated fixed header."]
+    header_size, version, flags = struct.unpack_from("<III", data, 16)
+    lines = [f"Languages.bin header size: {header_size}; version: {version}; flags: {flags}"]
+    if (header_size, version, flags) != (20, 44, 1):
+        lines.append("Languages.bin layout is not the documented v44 format; retained for research.")
+        return lines
+
+    view = memoryview(data)
+    pos = 28
+
+    def take(size: int, field: str) -> memoryview:
+        nonlocal pos
+        if size > len(view) - pos:
+            raise RepairError(f"Truncated Languages.bin {field}.")
+        start = pos
+        pos += size
+        return view[start:pos]
+
+    def u32(field: str) -> int:
+        return struct.unpack("<I", take(4, field))[0]
+
+    def count(field: str, minimum: int) -> int:
+        value = u32(field)
+        if value > (len(view) - pos) // minimum:
+            raise RepairError(f"Languages.bin {field} exceeds remaining table bounds.")
+        return value
+
+    def blob(field: str) -> memoryview:
+        return take(u32(field + " length"), field)
+
+    try:
+        language_count = count("language count", 4)
+        for _ in range(language_count):
+            blob("language code")
+        dictionary = blob("dictionary")
+        if dictionary[:4] != b"\x37\xA4\x30\xEC":
+            raise RepairError("Languages.bin Zstandard dictionary magic is missing.")
+        paths = count("path count", 12)
+        labels = raw = compressed = stored = decoded = 0
+        for _ in range(paths):
+            blob("path prefix")
+            chunk = blob("string chunk")
+            for _ in range(count("label count", 12)):
+                blob("label name")
+                offset, size, entry_flags = struct.unpack("<IHH", take(8, "label fields"))
+                if offset > len(chunk) or size > len(chunk) - offset:
+                    raise RepairError("Languages.bin label exceeds its string chunk.")
+                labels += 1
+                stored += size
+                if entry_flags & 0x0200:
+                    compressed += 1
+                    length = 0
+                    # A compressed slice starts with a bounded ULEB128 length;
+                    # inspect only this prefix, not its magicless Zstd frame.
+                    for index, byte in enumerate(chunk[offset:offset + min(size, 10)]):
+                        if index == 9 and byte > 1:
+                            raise RepairError("Languages.bin decoded length ULEB128 overflow.")
+                        length |= (byte & 0x7F) << (7 * index)
+                        if not byte & 0x80:
+                            if index + 1 == size:
+                                raise RepairError("Languages.bin compressed label has no frame.")
+                            decoded += length
+                            break
+                    else:
+                        raise RepairError("Languages.bin truncated decoded length ULEB128.")
+                else:
+                    raw += 1
+        lines.append(f"Languages.bin v44 table: {language_count:,} languages; "
+                     f"{len(dictionary):,} dictionary bytes; {paths:,} paths; {labels:,} labels.")
+        lines.append(f"Label slices: {raw:,} raw; {compressed:,} compressed; {stored:,} stored bytes; "
+                     f"{decoded:,} declared compressed-label decoded bytes (not decompression-verified).")
+        lines.append(f"Languages.bin unexplained trailing bytes: {len(view) - pos:,}.")
+    except RepairError as exc:
+        lines.append(f"Languages.bin diagnostic unavailable: {exc}")
+    return lines
+
 _CACHE_METADATA_NAMES = {"packages.bin", "dependancies.bin", "dependencies.bin", "languages.bin"}
 _LOOSE_METADATA_NAMES = _CACHE_METADATA_NAMES | {"warframe.x64.exe", "buildlabel.txt"}
 _METADATA_TOC_RE = re.compile(r"[HBF]\..+\.toc", re.IGNORECASE)
@@ -4238,6 +4317,14 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         # component other than H. Only inspect those non-H candidates when
         # the container or independent header hash provides evidence.
         manifest = _is_research_manifest(name)
+        if name == "languages.bin":
+            identity = (name, digest)
+            if identity not in inspected_payloads:
+                report.extend(f"  {line}" for line in _languages_diagnostics(data))
+                inspected_payloads.add(identity)
+            else:
+                report.append("  Identical payload already inspected.")
+            return
         if ((packages_header and (name == "packages.bin" or manifest))
                 or (manifest and (data.startswith(SHCC_PREAMBLE)
                                   or _manifest_header_self_hash(data)))):
@@ -4272,10 +4359,10 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                 continue
             try:
                 relative = Path(label) / path.name
-                if path.name.casefold() == "packages.bin" or _is_research_manifest(path.name):
+                if path.name.casefold() in {"packages.bin", "languages.bin"} or _is_research_manifest(path.name):
                     save_metadata(relative, path.name, path.read_bytes(), packages_header=True)
                 else:
-                    # Only Packages/manifest diagnostics need full payloads.
+                    # Other loose research files can be exported incrementally.
                     size, digest = _export_loose_file(path, output / relative)
                     report.append(f"{relative.as_posix()}; {size:,} bytes; "
                                   f"SHA-256 {digest}; source: {path.name}")
@@ -5030,6 +5117,7 @@ def collect_manifest_assets(
                 expected_hash=expected_manifest_hash,
                 oodle=oodle,
                 label="Manifest",
+                invalid_exact=(manifest_path, _single_line_console_text(exc)) if isinstance(exc, RepairError) else None,
             )
             if status not in {"present", "downloaded", "repaired"}:
                 print_error(f"Could not recover manifest: {detail or status}")

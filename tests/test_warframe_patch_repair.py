@@ -381,6 +381,26 @@ class ResearchMetadataTests(unittest.TestCase):
         (cache / (name + ".toc")).write_bytes(toc)
         (cache / (name + ".cache")).write_bytes(data)
 
+    def test_languages_v44_diagnostics_validate_slice_bounds(self):
+        def blob(value):
+            return struct.pack("<I", len(value)) + value
+
+        chunk = b"raw\0" + b"\x03frame"
+        data = bytes(16) + struct.pack("<IIII", 20, 44, 1, 1) + blob(b"_en")
+        data += blob(b"\x37\xA4\x30\xECdict") + struct.pack("<I", 1)
+        data += blob(b"/Lotus/Language/") + blob(chunk) + struct.pack("<I", 2)
+        data += blob(b"Raw") + struct.pack("<IHH", 0, 4, 0)
+        data += blob(b"Compressed") + struct.pack("<IHH", 4, 6, 0x200)
+        report = "\n".join(repair._languages_diagnostics(data))
+        self.assertIn("1 languages; 8 dictionary bytes; 1 paths; 2 labels", report)
+        self.assertIn("1 raw; 1 compressed; 10 stored bytes; 3 declared", report)
+        self.assertIn("unexplained trailing bytes: 0", report)
+        bad = data[:-8] + struct.pack("<IHH", 9, 6, 0x200)
+        self.assertIn("exceeds its string chunk", "\n".join(repair._languages_diagnostics(bad)))
+        self.assertIn("Truncated", "\n".join(repair._languages_diagnostics(data[:-1])))
+        other = data[:20] + struct.pack("<I", 47) + data[24:]
+        self.assertIn("not the documented v44 format", "\n".join(repair._languages_diagnostics(other)))
+
     def test_extract_metadata_from_loose_and_cache_sources(self):
         packages, _ = SeededPackagesTests.fixture(47)
         with tempfile.TemporaryDirectory() as temp:
@@ -1133,6 +1153,7 @@ class ManifestHeaderTests(unittest.TestCase):
                 self.assertEqual(kwargs["content_root"], root)
                 self.assertEqual(kwargs["name"], "0/" + name)
                 self.assertEqual(kwargs["expected_hash"], repair.b64m_encode(digest))
+                self.assertEqual(kwargs["invalid_exact"][0], path)
                 path.write_bytes(valid)
                 return "repaired", "CDN", 200
 
