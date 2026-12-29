@@ -2258,6 +2258,32 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                     with self.assertRaisesRegex(repair.RepairError, message):
                         list(repair.iter_toc_entries(toc_path))
 
+    def test_toc_resolves_forward_directory_references(self) -> None:
+        toc = Path("H.Test.toc")
+        def record(offset, parent, name):
+            return repair.TOC_ENTRY.pack(offset, 1, 1, 1, 0, parent, name)
+
+        data = struct.pack("<II", repair.TOC_MAGIC, 20) + b"".join((
+            record(0, 1, b"Asset"),
+            record(-1, 2, b"Child"),
+            record(-1, 0, b"Parent"),
+            record(1, 2, b"Other"),
+        ))
+        entries = list(repair._iter_toc_entries(toc, data))
+        self.assertEqual([entry.logical_path for entry in entries],
+                         ["/Parent/Child/Asset", "/Parent/Other"])
+        self.assertEqual([entry.offset for entry in entries], [0, 1])
+
+    def test_toc_rejects_directory_cycles_and_missing_parents(self) -> None:
+        for first, second, message in ((2, 1, "Cyclic"), (1, 0, "Cyclic"),
+                                       (3, 0, "Invalid parent")):
+            with self.subTest(first=first, second=second):
+                data = struct.pack("<II", repair.TOC_MAGIC, 20)
+                data += repair.TOC_ENTRY.pack(-1, 0, 0, 0, 0, first, b"A")
+                data += repair.TOC_ENTRY.pack(-1, 0, 0, 0, 0, second, b"B")
+                with self.assertRaisesRegex(repair.RepairError, message):
+                    list(repair._iter_toc_entries(Path("H.Test.toc"), data))
+
     def test_deleted_toc_entry_does_not_require_valid_parent_or_lengths(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             toc = Path(temp) / "H.Test.toc"

@@ -3332,13 +3332,45 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
             f"magic=0x{magic:08X}, version={version}"
         )
 
-    directories: list[str] = [""]
+    # Parent indices refer to directory records only (root = 0), not to
+    # preceding records. Collect them first, including forward references.
+    records = memoryview(data)[8:]
+    directory_records: list[tuple[int, str]] = [(0, "")]
+    for cache_offset, _, _, _, _, parent_index, raw_name in TOC_ENTRY.iter_unpack(records):
+        if cache_offset == -1:
+            name = _decode_toc_name(raw_name)
+            if not name:
+                raise RepairError(f"Empty directory name in {toc_path.name}")
+            directory_records.append((parent_index, name))
+
+    directories: list[str | None] = [None] * len(directory_records)
+    directories[0] = ""
+    for index in range(1, len(directory_records)):
+        if directories[index] is not None:
+            continue
+        pending: list[int] = []
+        visiting: set[int] = set()
+        current = index
+        while directories[current] is None:
+            if current in visiting:
+                raise RepairError(f"Cyclic parent directory index {current} in {toc_path.name}")
+            visiting.add(current)
+            pending.append(current)
+            parent_index = directory_records[current][0]
+            if not 0 <= parent_index < len(directories):
+                raise RepairError(f"Invalid parent directory index {parent_index} in {toc_path.name}")
+            current = parent_index
+        parent = directories[current]
+        for current in reversed(pending):
+            parent = f"{parent}/{directory_records[current][1]}"
+            directories[current] = parent
+
     cache_path = toc_path.with_suffix(".cache")
 
     for (
         cache_offset, timestamp, compressed_len, length, _reserved,
         parent_dir_index, raw_name,
-    ) in TOC_ENTRY.iter_unpack(memoryview(data)[8:]):
+    ) in TOC_ENTRY.iter_unpack(records):
         if cache_offset != -1 and timestamp == 0:
             # Deleted/duplicate entries need not have usable live-file metadata.
             continue
@@ -3354,7 +3386,6 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
         logical_path = f"{parent}/{name}" if parent else f"/{name}"
 
         if cache_offset == -1:
-            directories.append(logical_path)
             continue
 
         if cache_offset < 0:
