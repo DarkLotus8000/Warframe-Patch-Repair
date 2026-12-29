@@ -2133,6 +2133,31 @@ class ShccOodleTests(unittest.TestCase):
         with self.assertRaisesRegex(repair.RepairError, "subsequent"):
             repair._decode_cache_entry(entry, raw, object())
 
+    def test_cache_windows_rejects_trailing_framed_data(self) -> None:
+        def frame(payload):
+            return ((0x80000000 | (len(payload) << 2)).to_bytes(4, "big")
+                    + ((len(payload) << 5) | 1).to_bytes(4, "big") + payload)
+
+        for payloads in ((b"ABCD",), (b"ABCD", b"EFGH")):
+            raw = b"".join(map(frame, payloads))
+            decoded = b"".join(payloads)
+            entry = repair.CacheEntry(Path("unused"), "/Asset", 0, len(raw), len(decoded))
+            self.assertEqual(repair._decode_cache_entry(entry, raw, object()), decoded)
+            for trailing in (b"bad", frame(b"EXTRA")):
+                with self.subTest(payloads=payloads, trailing=trailing):
+                    bad = raw + trailing
+                    entry = repair.CacheEntry(Path("unused"), "/Asset", 0, len(bad), len(decoded))
+                    with self.assertRaisesRegex(repair.RepairError, "trailing bytes"):
+                        repair._decode_cache_entry(entry, bad, object())
+
+    def test_cache_windows_decode_rejects_negative_fields_and_nonempty_zero_output(self) -> None:
+        for offset, compressed, length, raw in ((-1, 0, 0, b""), (0, -1, 0, b""),
+                                                (0, 0, -1, b""), (0, 1, 0, b"x")):
+            with self.subTest(offset=offset, compressed=compressed, length=length):
+                entry = repair.CacheEntry(Path("unused"), "/Asset", offset, compressed, length)
+                with self.assertRaises(repair.RepairError):
+                    repair._decode_cache_entry(entry, raw, object())
+
     def test_cache_windows_negative_direct_entry_is_rejected(self) -> None:
         entry = repair.CacheEntry(Path("unused"), "/Asset", 0, -1, 1)
         with self.assertRaisesRegex(repair.RepairError, "Negative"):

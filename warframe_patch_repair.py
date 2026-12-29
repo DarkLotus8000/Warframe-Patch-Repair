@@ -3336,8 +3336,13 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
     # preceding records. Collect them first, including forward references.
     records = memoryview(data)[8:]
     directory_records: list[tuple[int, str]] = [(0, "")]
-    for cache_offset, _, _, _, _, parent_index, raw_name in TOC_ENTRY.iter_unpack(records):
-        if cache_offset == -1:
+    # Inspect only the offset in the first pass; avoid unpacking and allocating
+    # every file name and record twice for large, mostly-file TOCs.
+    read_offset = struct.Struct("<q").unpack_from
+    unpack = TOC_ENTRY.unpack_from
+    for offset in range(0, len(records), TOC_ENTRY.size):
+        if read_offset(records, offset)[0] == -1:
+            _, _, _, _, _, parent_index, raw_name = unpack(records, offset)
             name = _decode_toc_name(raw_name)
             if not name:
                 raise RepairError(f"Empty directory name in {toc_path.name}")
@@ -3371,8 +3376,9 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
         cache_offset, timestamp, compressed_len, length, _reserved,
         parent_dir_index, raw_name,
     ) in TOC_ENTRY.iter_unpack(records):
-        if cache_offset != -1 and timestamp == 0:
-            # Deleted/duplicate entries need not have usable live-file metadata.
+        if cache_offset == -1 or timestamp == 0:
+            # Directories were resolved in the first pass; deleted/duplicate
+            # entries need not have usable live-file metadata.
             continue
         name = _decode_toc_name(raw_name)
         if not name:
@@ -3384,9 +3390,6 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
 
         parent = directories[parent_dir_index]
         logical_path = f"{parent}/{name}" if parent else f"/{name}"
-
-        if cache_offset == -1:
-            continue
 
         if cache_offset < 0:
             raise RepairError(
@@ -3474,6 +3477,8 @@ def decompress_cache_entry(entry: CacheEntry, oodle: Oodle) -> bytes:
 def _decode_cache_entry(
     entry: CacheEntry, raw: bytes, oodle: Oodle, *, progress_name: str | None = None,
 ) -> bytes:
+    if min(entry.offset, entry.compressed_len, entry.length) < 0:
+        raise RepairError(f"Negative Cache.Windows entry field for {entry.logical_path}.")
     if len(raw) != entry.compressed_len:
         raise RepairError("Cache.Windows raw entry length mismatch.")
     if entry.compressed_len == entry.length:
@@ -3526,6 +3531,8 @@ def _decode_cache_entry(
                 raise RepairError("Cache.Windows block decompressed length mismatch.")
             if progress is not None:
                 progress.update(decompressed_len)
+            if len(output) + decompressed_len == entry.length and pos != len(raw):
+                raise RepairError("Unexpected trailing bytes in Cache.Windows compressed entry.")
             if not output and decompressed_len == entry.length:
                 return decompressed
             output.extend(decompressed)
@@ -3540,6 +3547,8 @@ def _decode_cache_entry(
         raise RepairError(
             f"Cache.Windows entry produced {len(output)} bytes; expected {entry.length}."
         )
+    if pos != len(raw):
+        raise RepairError("Unexpected trailing bytes in Cache.Windows compressed entry.")
     return bytes(output)
 
 def parse_common_header(data: bytes) -> tuple[bytes, int]:
