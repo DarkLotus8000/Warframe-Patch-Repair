@@ -10,6 +10,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import mmap
 import ntpath
 import os
 import re
@@ -4126,7 +4127,7 @@ def _packages_diagnostics(data: bytes) -> list[str]:
         lines.append(f"Version {version} remains unsupported in normal repair pending real-data validation.")
     return lines
 
-def _languages_diagnostics(data: bytes) -> list[str]:
+def _languages_diagnostics(data: bytes | mmap.mmap) -> list[str]:
     """Inventory the documented v44 table without decoding localization text."""
     if len(data) < 28:
         return ["Languages.bin diagnostic unavailable: truncated fixed header."]
@@ -4307,6 +4308,14 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         except RepairError as exc:
             report.append(f"  Manifest diagnostic unavailable: {exc}")
 
+    def inspect_languages(data: bytes | mmap.mmap, digest: str) -> None:
+        identity = ("languages.bin", digest)
+        if identity in inspected_payloads:
+            report.append("  Identical payload already inspected.")
+            return
+        report.extend(f"  {line}" for line in _languages_diagnostics(data))
+        inspected_payloads.add(identity)
+
     def save_metadata(relative: Path, source: str, data: bytes, *, packages_header: bool) -> None:
         nonlocal exported
         digest = save(relative, source, data)
@@ -4318,12 +4327,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         # the container or independent header hash provides evidence.
         manifest = _is_research_manifest(name)
         if name == "languages.bin":
-            identity = (name, digest)
-            if identity not in inspected_payloads:
-                report.extend(f"  {line}" for line in _languages_diagnostics(data))
-                inspected_payloads.add(identity)
-            else:
-                report.append("  Identical payload already inspected.")
+            inspect_languages(data, digest)
             return
         if ((packages_header and (name == "packages.bin" or manifest))
                 or (manifest and (data.startswith(SHCC_PREAMBLE)
@@ -4359,7 +4363,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                 continue
             try:
                 relative = Path(label) / path.name
-                if path.name.casefold() in {"packages.bin", "languages.bin"} or _is_research_manifest(path.name):
+                if path.name.casefold() == "packages.bin" or _is_research_manifest(path.name):
                     save_metadata(relative, path.name, path.read_bytes(), packages_header=True)
                 else:
                     # Other loose research files can be exported incrementally.
@@ -4368,6 +4372,17 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                                   f"SHA-256 {digest}; source: {path.name}")
                     exported += 1
                     found.add(path.name.casefold())
+                    if path.name.casefold() == "languages.bin":
+                        # Inspect the exact exported bytes, without a second
+                        # whole-file allocation or mapping duplicate payloads.
+                        if ("languages.bin", digest) in inspected_payloads:
+                            report.append("  Identical payload already inspected.")
+                        elif not size:
+                            inspect_languages(b"", digest)
+                        else:
+                            with (output / relative).open("rb") as source:
+                                with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                                    inspect_languages(data, digest)
             except (OSError, RepairError) as exc:
                 failure(path.name, exc)
 

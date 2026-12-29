@@ -401,6 +401,19 @@ class ResearchMetadataTests(unittest.TestCase):
         other = data[:20] + struct.pack("<I", 47) + data[24:]
         self.assertIn("not the documented v44 format", "\n".join(repair._languages_diagnostics(other)))
 
+    def test_loose_languages_metadata_is_streamed(self):
+        for payload in (b"", bytes(16) + struct.pack("<III", 20, 47, 1)):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "Cache.Windows").mkdir()
+                (root / "Languages.bin").write_bytes(payload)
+                output = root / "research"
+                with patch.object(Path, "read_bytes", side_effect=AssertionError("not streaming")), \
+                        redirect_stdout(io.StringIO()):
+                    repair.dump_research_metadata(root, output)
+                self.assertEqual((output / "loose/Languages.bin").read_bytes(), payload)
+                self.assertIn("Languages.bin", (output / "report.txt").read_text(encoding="utf-8"))
+
     def test_extract_metadata_from_loose_and_cache_sources(self):
         packages, _ = SeededPackagesTests.fixture(47)
         with tempfile.TemporaryDirectory() as temp:
