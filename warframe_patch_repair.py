@@ -64,6 +64,7 @@ MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
 DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
 DEFAULT_DOWNLOAD_WORKERS = 2
+DEFAULT_TYPE_CACHE = Path(__file__).resolve().parent / "TypeCache"
 MAX_DOWNLOAD_WORKERS = 1024
 VERIFY_PROGRESS_MIN_BYTES = 16 * 1024 * 1024
 DISK_LOW_WARNING_BYTES = 1 * 1024 * 1024 * 1024
@@ -5925,7 +5926,7 @@ def run(
     stripped_output: Path | None = None,
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     expected_base_fingerprint: str | None = None,
-    type_cache: Path | None = None,
+    type_cache: Path | None = DEFAULT_TYPE_CACHE,
     parallel_oodle: bool = False,
 ) -> int:
     if expected_base_fingerprint is not None:
@@ -6620,11 +6621,17 @@ def _main() -> int:
         action="store_true",
         help="allow independent CDN workers to decompress concurrently (experimental)",
     )
-    parser.add_argument(
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument(
         "--type-cache",
         type=Path,
         metavar="DIRECTORY",
-        help="optionally reuse executable type analysis by exact SHA-256 content",
+        help="override the executable type cache directory (default: TypeCache beside the script)",
+    )
+    cache_options.add_argument(
+        "--no-type-cache",
+        action="store_true",
+        help="disable persistent executable type caching",
     )
     parser.add_argument(
         "-w",
@@ -6652,7 +6659,7 @@ def _main() -> int:
             if (
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
-                or args.base_fingerprint is not None or args.type_cache is not None
+                or args.base_fingerprint is not None or args.type_cache is not None or args.no_type_cache
                 or args.parallel_oodle or args.download_workers is not None
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
@@ -6694,7 +6701,7 @@ def _main() -> int:
                 stripped_output=args.stripped_output,
                 download_workers=args.download_workers,
                 expected_base_fingerprint=args.base_fingerprint,
-                type_cache=args.type_cache,
+                type_cache=None if args.no_type_cache else (args.type_cache or DEFAULT_TYPE_CACHE),
                 parallel_oodle=args.parallel_oodle,
             )
     except KeyboardInterrupt:
