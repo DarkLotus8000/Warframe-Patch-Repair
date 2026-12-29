@@ -2260,6 +2260,33 @@ class FilesystemDiagnosticTests(unittest.TestCase):
             self.assertEqual((size, digest), (len(data), repair.hashlib.sha256(data).hexdigest()))
             self.assertEqual(target.read_bytes(), data)
 
+    def test_streamed_loose_export_reuses_buffer_and_handles_empty_files(self):
+        for length in (0, 1, 1024 * 1024, 2 * 1024 * 1024 + 17):
+            with self.subTest(length=length), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "source.bin"
+                data = (b"abc" * ((length + 2) // 3))[:length]
+                source.write_bytes(data)
+                target = root / "export.bin"
+                original = repair._write_research_export
+                buffers = []
+
+                def inspect(path, size, chunks):
+                    def observed():
+                        for chunk in chunks:
+                            self.assertIsInstance(chunk, memoryview)
+                            buffers.append(chunk.obj)
+                            yield chunk
+                    return original(path, size, observed())
+
+                with patch.object(repair, "_write_research_export", side_effect=inspect):
+                    size, digest = repair._export_loose_file(source, target)
+                self.assertEqual(size, length)
+                self.assertEqual(digest, repair.hashlib.sha256(data).hexdigest())
+                self.assertEqual(target.read_bytes(), data)
+                self.assertEqual(len(buffers), (length + 1024 * 1024 - 1) // (1024 * 1024))
+                self.assertTrue(all(buffer is buffers[0] for buffer in buffers))
+
     def test_activity_progress_skips_throttled_formatting(self):
         with patch.object(repair.sys, "stdout", FakeTTY()):
             progress = repair.ActivityProgress("Scanning", 100)

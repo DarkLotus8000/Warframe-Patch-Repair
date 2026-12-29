@@ -4094,7 +4094,14 @@ def _export_buffer(path: Path, data: bytes, *, reserve: int = DISK_SAFETY_HEADRO
 def _export_loose_file(source: Path, destination: Path) -> tuple[int, str]:
     with source.open("rb") as file:
         size = os.fstat(file.fileno()).st_size
-        digest = _write_research_export(destination, size, iter(lambda: file.read(1024 * 1024), b""))
+        buffer = bytearray(min(max(size, 1), 1024 * 1024))
+        view = memoryview(buffer)
+
+        def chunks():
+            while count := file.readinto(buffer):
+                yield view[:count]
+
+        digest = _write_research_export(destination, size, chunks())
     return size, digest
 
 def dump_packages_from_cache(root: Path, output: Path) -> int:
