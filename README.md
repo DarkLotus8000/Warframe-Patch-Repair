@@ -26,7 +26,7 @@ Example:
 py warframe_patch_repair.py "D:\GitHub\U44.0.x\44.0.2" "D:\Warframe\Original-Steam-Base"
 ```
 
-Use the original, unupdated Steam base used for the capture, or its `Cache.Windows` directory. Normal repair modifies the patch in place, not the base.
+Use the original, unupdated Steam base used for the capture, or its `Cache.Windows` directory. Normal repair modifies the patch in place, not the base. Executable type analysis is cached automatically in `TypeCache/` beside the script.
 
 The script attempts to recover missing target manifests and assets. Unverified manifest coverage, unresolved assets or repair failures result in an incomplete run and a non-zero exit status. Ctrl+C cancels the repair while preserving completed files.
 
@@ -45,7 +45,8 @@ The script attempts to recover missing target manifests and assets. Unverified m
 | `-s`, `--only-stripped` | Export changed/new stripped assets without modifying the source patch. |
 | `-o`, `--stripped-output <path>` | Specify a new output directory for stripped assets. |
 | `--base-fingerprint <SHA256>` | Require the previously recorded H.TOC fingerprint of a verified base, not its entire installation. |
-| `--type-cache <directory>` | Cache executable type analysis for repeated runs. |
+| `--type-cache <directory>` | Override the default executable type cache directory (`TypeCache/` beside the script). |
+| `--no-type-cache` | Disable persistent executable type caching. |
 | `--parallel-oodle` | Experimental concurrent Oodle decompression. |
 | `-w <N>`, `--download-workers <N>`, `--download-threads <N>` | Download threads (1–1024; default 2). |
 
