@@ -7,3 +7,5 @@ venv/
 .pytest_cache/
 .coverage
 htmlcov/
+
+/TypeCache/
