@@ -2332,10 +2332,13 @@ def _decompress_oodle_payload(
             block = bytes(payload[offset:offset + compressed_size])
             offset += compressed_size
 
-            if not block or block[0] != 0x8C:
+            # Equal framed sizes mean raw storage, including in type-2 chunks.
+            if compressed_size == decompressed_size:
+                decoded = block
+            elif block[0] == 0x8C:
+                decoded = oodle.decompress(block, decompressed_size)
+            else:
                 raise RepairError("Unexpected Oodle block data.")
-
-            decoded = oodle.decompress(block, decompressed_size)
             if len(decoded) != decompressed_size:
                 raise RepairError("Oodle block decompressed length mismatch.")
             if progress is not None:

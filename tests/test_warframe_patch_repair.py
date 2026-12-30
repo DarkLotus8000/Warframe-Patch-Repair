@@ -2681,6 +2681,54 @@ class ShccOodleTests(unittest.TestCase):
         entry = repair.CacheEntry(Path("unused"), "/Asset", 0, len(framed), len(decoded))
         self.assertIs(repair._decode_cache_entry(entry, framed, Decoder()), decoded)
 
+    def test_shcc_type2_raw_header_does_not_load_oodle(self):
+        digest = bytes(range(16))
+        framed = struct.pack(">II", 0x80000000 | (len(digest) << 2),
+                             (len(digest) << 5) | 1) + digest
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, len(digest), len(framed)) + framed + b"\x52"
+        data = body + struct.pack("<I", repair.crc32c(body))
+        decoder = Mock()
+        repair.validate_shcc(data, repair.b64m_encode(digest), decoder)
+        decoder.decompress.assert_not_called()
+
+    def test_shcc_type2_mixed_raw_and_oodle_blocks(self):
+        def frame(block, decoded_size):
+            return struct.pack(">II", 0x80000000 | (len(block) << 2),
+                               (decoded_size << 5) | 1) + block
+
+        # U45 textures mix raw blocks and Oodle blocks within a type-2 chunk.
+        # Even a raw block starting with 0x8C must bypass Oodle.
+        raw1, raw2, block, decoded = b"raw!", b"\x8Craw", b"\x8Ctest", b"decoded" * 10
+        expected = raw1 + decoded + raw2
+        framed = frame(raw1, len(raw1)) + frame(block, len(decoded)) + frame(raw2, len(raw2))
+        chunk = struct.pack("<BII", 2, len(expected), len(framed)) + framed
+        decoder = Mock()
+        decoder.decompress.return_value = decoded
+        self.assertEqual(repair._decode_chunk(chunk, 0, decoder), (expected, len(chunk)))
+        decoder.decompress.assert_called_once_with(block, len(decoded))
+
+    def test_shcc_type2_unequal_non_oodle_block_is_rejected(self):
+        block = b"raw!"
+        framed = struct.pack(">II", 0x80000000 | (len(block) << 2), (5 << 5) | 1) + block
+        decoder = Mock()
+        with self.assertRaisesRegex(repair.RepairError, "Unexpected Oodle block data"):
+            repair._decompress_oodle_payload(framed, 5, decoder)
+        decoder.decompress.assert_not_called()
+
+    def test_shcc_type2_raw_block_bounds_are_checked(self):
+        block = b"raw!"
+        framed = struct.pack(">II", 0x80000000 | (len(block) << 2),
+                             (len(block) << 5) | 1) + block
+        decoder = Mock()
+        for payload, size, error in (
+            (framed[:-1], len(block), "Truncated Oodle block"),
+            (framed, len(block) - 1, "exceeds remaining SHCC output"),
+            (framed + b"extra", len(block), "trailing bytes"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(repair.RepairError, error):
+                repair._decompress_oodle_payload(payload, size, decoder)
+        decoder.decompress.assert_not_called()
+
     def test_shcc_oodle_rejects_wrong_individual_output_length(self):
         block = b"\x8Ctest"
         framed = (0x80000000 | (len(block) << 2)).to_bytes(4, "big")

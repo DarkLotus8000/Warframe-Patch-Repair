@@ -361,10 +361,12 @@ The header decoder currently handles:
 
 ```text
 chunk type 0 -> uncompressed
-chunk type 2 -> Oodle-compressed
+chunk type 2 -> framed blocks (raw or Oodle-compressed)
 ```
 
-Any other chunk type is rejected rather than guessed.
+Equal stored/decompressed block sizes indicate raw data, even in type-2 chunks.
+This was confirmed in 27 U45.0.5.1 CDN textures (119 raw blocks, all in F chunks).
+Unequal sizes require the observed Oodle marker. Other chunk types are rejected.
 
 # 7. Oodle runtime policy
 
