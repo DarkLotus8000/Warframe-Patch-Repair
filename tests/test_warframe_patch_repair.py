@@ -3780,6 +3780,20 @@ class DownloadPlanningTests(unittest.TestCase):
                     self.assertEqual(verify.call_count, 2 if replaced else 1)
                     self.assertEqual(download.call_count, 0 if replaced else 1)
 
+    def test_rejected_check_compares_opened_file_identity_not_path_stat(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "corrupt.bin"
+            path.write_bytes(b"bad")
+            with path.open("rb") as stream:
+                signature = repair._file_signature(repair.os.fstat(stream.fileno()))
+            rejected = {path: repair.RejectedLocalObject(signature, "bad object")}
+            # Simulate platforms where path.stat() and fstat() expose different
+            # identity fields. Rechecking an unchanged file must not rely on stat().
+            with patch.object(Path, "stat", side_effect=AssertionError("path-stat identity is not comparable")):
+                self.assertEqual(repair._rejected_local_reason(rejected, path), "bad object")
+            path.write_bytes(b"changed")
+            self.assertIsNone(repair._rejected_local_reason(rejected, path))
+
     def test_preflight_read_error_is_not_cached_as_corruption(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

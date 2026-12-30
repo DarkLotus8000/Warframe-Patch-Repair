@@ -4221,8 +4221,11 @@ def _rejected_local_reason(rejected: dict[Path, RejectedLocalObject] | None,
                            path: Path) -> str | None:
     if rejected and (check := rejected.get(path)) is not None:
         try:
-            if _file_signature(path.stat()) == check.signature:
-                return check.reason
+            # Compare two opened-file snapshots. Windows path.stat() and fstat()
+            # can expose different file IDs/metadata even for the same file.
+            with path.open("rb") as stream:
+                if _file_signature(os.fstat(stream.fileno())) == check.signature:
+                    return check.reason
         except OSError:
             pass
     return None
