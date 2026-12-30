@@ -437,6 +437,20 @@ class SeededPackagesTests(unittest.TestCase):
                 repair.dump_packages_from_cache(cache, output)
             self.assertEqual(archive.read_bytes(), b"pad" + data)
 
+    def test_extract_packages_ignores_non_root_namespaces(self):
+        data, _ = self.fixture()
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / "Cache.Windows"
+            cache.mkdir()
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, len(data), len(data), 0, 0, b"Packages.bin")
+            for name in ("H.Misc", "H.Misc_de", "H.ShadersDx11", "H.ShadersDx12"):
+                (cache / (name + ".toc")).write_bytes(toc)
+                (cache / (name + ".cache")).write_bytes(data)
+            entry, raw = repair.extract_packages_from_cache(cache, object())
+            self.assertEqual(entry.cache_path.name, "H.Misc.cache")
+            self.assertEqual(raw, data)
+
     def test_extract_rejects_multiple_live_packages_entries(self):
         with tempfile.TemporaryDirectory() as temp:
             cache = Path(temp) / "Cache.Windows"
@@ -783,7 +797,7 @@ class StrippedPreflightTests(unittest.TestCase):
                 evidence = repair.build_patch_type_evidence([observation], None, None)
             resolver = repair.TypeResolver(None, None, evidence)
             cached = {}
-            with patch.object(repair, "verify_shcc", return_value=True) as verify, \
+            with patch.object(repair, "validate_shcc", return_value=None) as verify, \
                     patch.object(repair, "atomic_write") as write, redirect_stdout(io.StringIO()):
                 planned, total = repair.plan_manifest_downloads(
                     [asset], content_root=target, source_content_root=source, oodle=object(),
@@ -1003,6 +1017,35 @@ class BaseComparisonTests(unittest.TestCase):
                     result = repair.classify_manifest_against_base(assets, base, workers=workers)
                 self.assertEqual(read.call_count, 2)
                 self.assertEqual(result, ([], 1, 1, {}))
+
+    def test_large_uncompressed_base_headers_read_only_required_prefix(self):
+        digest = bytes(range(16))
+        length = 128 * 1024
+        short = digest + struct.pack("<III", 0, 0, 0x44)
+        long = digest + struct.pack("<II", 0, 6000) + bytes(6000) + b"\0" + struct.pack("<I", 0x45)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "H.Misc.cache").write_bytes(short.ljust(length, b"\0") + long.ljust(length, b"\0"))
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, length, length, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(length, 1, length, length, 0, 0, b"B")
+            toc += repair.TOC_ENTRY.pack(length * 2, 1, length, length, 0, 0, b"Truncated")
+            (root / "H.Misc.toc").write_bytes(toc)
+            assets = [self.asset(name, digest) for name in ("A", "B", "Truncated")]
+            for workers in (1, 4):
+                base = repair.BaseHeaderCache(root, {(a.namespace, a.logical_path) for a in assets},
+                                              object(), workers=workers)
+                with patch.object(repair, "_read_cache_entry_from_stream",
+                                  wraps=repair._read_cache_entry_from_stream) as read, redirect_stdout(io.StringIO()):
+                    result = repair.classify_manifest_against_base(assets, base, workers=workers)
+                self.assertEqual(result, ([], 2, 1, {("0", "/A"): 0x44, ("0", "/B"): 0x45}))
+                calls = [(call.args[0].logical_path, call.kwargs.get("max_bytes")) for call in read.call_args_list]
+                self.assertEqual(calls, [
+                    ("/A", repair._BASE_HEADER_PREFIX_BYTES),
+                    ("/B", repair._BASE_HEADER_PREFIX_BYTES),
+                    ("/B", None),
+                    ("/Truncated", repair._BASE_HEADER_PREFIX_BYTES),
+                ])
 
     def test_partial_toc_does_not_prove_changed_or_new(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1895,6 +1938,30 @@ class HCacheCompletionTests(unittest.TestCase):
                 f"0/B.Cache.Windows_de.bin!E_{repair.b64m_encode(german)}",
             ],
         )
+
+    def test_recovered_manifest_family_must_still_match_verified_hash_and_type(self):
+        windows = bytes(range(16))
+        german = bytes(range(16, 32))
+        index = repair.HCacheIndex(13, {"/B.Cache.Windows.bin": windows, "/B.Cache.Windows_de.bin": german})
+        for wrong_type in (False, True):
+            with self.subTest(wrong_type=wrong_type), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                directory = root / "0"
+                directory.mkdir()
+                (directory / f"B.Cache.Windows.bin!E_{repair.b64m_encode(windows)}").write_bytes(b"fixture")
+                captured = repair.manifest_files(root)
+
+                def recover(**kwargs):
+                    type_id = 0xD if wrong_type else 0xE
+                    digest = german if wrong_type else windows
+                    wrong = f"B.Cache.Windows_de.bin!{type_id:X}_{repair.b64m_encode(digest)}"
+                    (directory / wrong).write_bytes(b"fixture")
+                    return "downloaded", "CDN", 200
+
+                with patch.object(repair, "_matching_h_cache_index", return_value=(index, 0xE)), \
+                        patch.object(repair, "repair_object", side_effect=recover), redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(repair.RepairError, "types changed" if wrong_type else "hashes changed"):
+                        repair.complete_target_manifests_from_h_cache(root, captured, object())
 
     def test_missing_manifests_download_in_parallel_after_target_verification(self):
         digest = bytes(range(16))
@@ -3075,7 +3142,7 @@ class DownloadPlanningTests(unittest.TestCase):
             destination = repair.local_path(content_root, name)
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(b"fixture")
-            with patch.object(repair, "verify_shcc", return_value=True):
+            with patch.object(repair, "validate_shcc", return_value=None):
                 planned, total = repair.plan_manifest_downloads(
                     [asset],
                     content_root=content_root,
@@ -3106,7 +3173,7 @@ class DownloadPlanningTests(unittest.TestCase):
             destination = repair.local_path(content_root, name)
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(b"fixture")
-            with patch.object(repair, "verify_shcc", return_value=True) as verifier:
+            with patch.object(repair, "validate_shcc", return_value=None) as verifier:
                 planned, total = repair.plan_manifest_downloads(
                     [asset],
                     content_root=content_root,
@@ -3669,6 +3736,77 @@ class DownloadPlanningTests(unittest.TestCase):
             self.assertEqual(result[0], "repaired")
             verify.assert_called_once()
             self.assertEqual(save.call_args.args[:2], (original, b"replacement"))
+
+    def test_preflight_invalid_object_is_reused_or_rechecked_if_replaced(self):
+        valid = ShccOodleTests._direct_shcc(bytes(range(16)))
+        corrupt = valid[:-1] + bytes([valid[-1] ^ 1])
+        for observed in (False, True):
+            for replaced in (False, True):
+                with self.subTest(observed=observed, replaced=replaced), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    asset = repair.ManifestAsset("0", "packed", "/Asset.bin", bytes(range(16)), len(valid))
+                    name = repair.cache_name(asset.logical_path, 0x44, asset.hash_b64, asset.namespace)
+                    path = root / name
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(corrupt)
+                    observation = repair.ObservedObject("0", asset.logical_path, 0x44, asset.hash_b64, path)
+                    with redirect_stdout(io.StringIO()):
+                        evidence = repair.build_patch_type_evidence([observation], None, None) if observed else None
+                    resolver = repair.TypeResolver(None, None, evidence)
+                    hints = {(asset.namespace, asset.logical_path): 0x44}
+                    rejected = {}
+                    with patch.object(repair, "validate_shcc", wraps=repair.validate_shcc) as verify, \
+                            patch.object(repair, "download_asset", return_value=(valid, None, 200)) as download, \
+                            redirect_stdout(io.StringIO()):
+                        planned, size = repair.plan_manifest_downloads(
+                            [asset], content_root=root, source_content_root=root, oodle=object(),
+                            resolver=resolver, base_type_hints=hints, base_group_type_hints={}, openwf_hints={},
+                            rejected_objects=rejected,
+                        )
+                        self.assertEqual((planned, size), ([asset], len(valid)))
+                        self.assertIn(path, rejected[asset.key])
+                        if replaced:
+                            new_path = path.with_suffix(".replacement")
+                            new_path.write_bytes(valid)
+                            repair.os.replace(new_path, path)
+                        result = repair.repair_planned_manifest_downloads(
+                            planned, content_root=root, source_content_root=root, oodle=object(),
+                            resolver=resolver, label="Completion", base_type_hints=hints,
+                            base_group_type_hints={}, openwf_hints={}, rejected_objects=rejected,
+                            overall_progress=repair.OverallDownloadProgress(size, len(planned)), workers=1,
+                        )
+                    self.assertEqual(path.read_bytes(), valid)
+                    self.assertEqual(result[asset.key][0], "present" if replaced else "repaired")
+                    self.assertEqual(verify.call_count, 2 if replaced else 1)
+                    self.assertEqual(download.call_count, 0 if replaced else 1)
+
+    def test_preflight_read_error_is_not_cached_as_corruption(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            asset = repair.ManifestAsset("0", "packed", "/Test.bin", bytes(16), 1)
+            name = repair.cache_name(asset.logical_path, 0x44, asset.hash_b64, asset.namespace)
+            path = root / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"fixture")
+            resolver = repair.TypeResolver(None, None, None)
+            hints = {(asset.namespace, asset.logical_path): 0x44}
+            rejected = {}
+            with patch.object(repair, "validate_shcc", side_effect=[OSError("read failed"), None]) as verify, \
+                    patch.object(repair, "download_asset") as download, redirect_stdout(io.StringIO()):
+                planned, size = repair.plan_manifest_downloads(
+                    [asset], content_root=root, oodle=object(), resolver=resolver, base_type_hints=hints,
+                    base_group_type_hints={}, openwf_hints={}, rejected_objects=rejected,
+                )
+                self.assertFalse(rejected)
+                result = repair.repair_planned_manifest_downloads(
+                    planned, content_root=root, source_content_root=root, oodle=object(),
+                    resolver=resolver, label="Completion", base_type_hints=hints,
+                    base_group_type_hints={}, openwf_hints={}, rejected_objects=rejected,
+                    overall_progress=repair.OverallDownloadProgress(size, len(planned)), workers=1,
+                )
+            self.assertEqual(result[asset.key][0], "present")
+            self.assertEqual(verify.call_count, 2)
+            download.assert_not_called()
 
     def test_planned_asset_verified_locally_is_removed_from_cdn_total(self):
         asset = repair.ManifestAsset("0", "packed", "/Asset.bin", bytes(16), 100)

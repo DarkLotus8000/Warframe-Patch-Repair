@@ -2983,6 +2983,13 @@ def complete_target_manifests_from_h_cache(
             + " | ".join(detail)
         )
 
+    completed_types, _ = _captured_manifest_metadata(completed)
+    if completed_types != {manifest_type}:
+        raise RepairError("B.Cache manifest types changed during H.Cache.bin completion.")
+    matches, reason, _ = _h_cache_matches_captured(index, completed)
+    if not matches:
+        raise RepairError(f"B.Cache manifest hashes changed during H.Cache.bin completion: {reason}")
+
     state = "verified-recovered" if missing else "verified-complete"
     if missing:
         print(f"[H.Cache] Manifest coverage: verified + recovered ({len(missing)} missing restored).")
@@ -3605,7 +3612,8 @@ def _warframe_block_lens(data: bytes | bytearray, offset: int) -> tuple[int, int
         return 0, 0
     return (num1 >> 2) & 0xFFFFFF, (num2 >> 5) & 0xFFFFFF
 
-def _read_cache_entry_from_stream(entry: CacheEntry, file: BinaryIO, cache_size: int) -> bytes:
+def _read_cache_entry_from_stream(entry: CacheEntry, file: BinaryIO, cache_size: int,
+                                  *, max_bytes: int | None = None) -> bytes:
     if min(entry.offset, entry.compressed_len, entry.length) < 0:
         raise RepairError(f"Negative Cache.Windows entry field for {entry.logical_path}.")
     if entry.offset > cache_size or entry.compressed_len > cache_size - entry.offset:
@@ -3614,12 +3622,13 @@ def _read_cache_entry_from_stream(entry: CacheEntry, file: BinaryIO, cache_size:
             f"offset {entry.offset}, compressed length {entry.compressed_len}, "
             f"cache size {cache_size}: {entry.cache_path.name}"
         )
+    size = entry.compressed_len if max_bytes is None else min(entry.compressed_len, max_bytes)
     file.seek(entry.offset)
-    data = file.read(entry.compressed_len)
-    if len(data) != entry.compressed_len:
+    data = file.read(size)
+    if len(data) != size:
         raise RepairError(
             f"Short read from {entry.cache_path.name}: "
-            f"{len(data)} of {entry.compressed_len} bytes."
+            f"{len(data)} of {size} bytes."
         )
     return data
 
@@ -3883,6 +3892,14 @@ def base_toc_fingerprint(cache_dir: Path) -> str:
         progress.finish()
     return digest.hexdigest()
 
+# CommonHeader normally fits in a small prefix of the installed H payload.
+_BASE_HEADER_PREFIX_BYTES = 4096
+_BASE_HEADER_PREFIX_MIN_BYTES = 64 * 1024
+
+def _decode_base_header(entry: CacheEntry, raw: bytes, oodle: Oodle) -> bytes:
+    # The reader may return a validated metadata prefix for uncompressed H entries.
+    return raw if entry.compressed_len == entry.length else _decode_cache_entry(entry, raw, oodle)
+
 class BaseHeaderCache:
     def __init__(
         self,
@@ -4030,6 +4047,17 @@ class BaseHeaderCache:
                 raise RepairError(reason) from exc
         assert self._stream is not None
         try:
+            if entry.compressed_len == entry.length and entry.length >= _BASE_HEADER_PREFIX_MIN_BYTES:
+                prefix = _read_cache_entry_from_stream(
+                    entry, self._stream, self._stream_size, max_bytes=_BASE_HEADER_PREFIX_BYTES
+                )
+                try:
+                    parse_common_header(prefix)
+                except RepairError:
+                    # Long/opaque headers need the existing full-read path.
+                    pass
+                else:
+                    return prefix
             return _read_cache_entry_from_stream(entry, self._stream, self._stream_size)
         except OSError as exc:
             self.close()
@@ -4037,7 +4065,7 @@ class BaseHeaderCache:
             raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
 
     def _read_header(self, entry: CacheEntry) -> bytes:
-        return _decode_cache_entry(entry, self._read_raw_header(entry), self.oodle)
+        return _decode_base_header(entry, self._read_raw_header(entry), self.oodle)
 
     def read_header_data(self, namespace: str, logical_path: str):
         entries = self.entries.get((namespace, logical_path))
@@ -4064,7 +4092,8 @@ class BaseHeaderCache:
             size = 0
             for key, group in groupby(ordered_assets, key=lambda a: (a.namespace, a.logical_path)):
                 data, incomplete = self.read_header_data(*key)
-                weight = sum(len(raw) + max(0, entry.length) for entry, raw in data)
+                weight = sum(len(raw) + (max(0, entry.length) if entry.compressed_len != entry.length else 0)
+                             for entry, raw in data)
                 if batch and (len(batch) >= 128 or size + weight > 2 * 1024 * 1024):
                     yield batch
                     batch = []
@@ -4083,7 +4112,7 @@ class BaseHeaderCache:
                 metadata = []
                 for entry, raw in data:
                     try:
-                        header = _decode_cache_entry(entry, raw, self.oodle)
+                        header = _decode_base_header(entry, raw, self.oodle)
                         if len(header) < 16:
                             raise RepairError("CommonHeader is too short to contain the manifest hash.")
                     except RepairError as exc:
@@ -4180,20 +4209,53 @@ class BaseHeaderCache:
                 f"{_plural(total, 'entry', 'entries')}; hashes still usable."
             )
 
+def _file_signature(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+@dataclass(frozen=True, slots=True)
+class RejectedLocalObject:
+    signature: tuple[int, int, int, int, int]
+    reason: str
+
+def _rejected_local_reason(rejected: dict[Path, RejectedLocalObject] | None,
+                           path: Path) -> str | None:
+    if rejected and (check := rejected.get(path)) is not None:
+        try:
+            if _file_signature(path.stat()) == check.signature:
+                return check.reason
+        except OSError:
+            pass
+    return None
+
 @contextmanager
-def _local_object_data(path: Path):
-    """Verify large existing objects without allocating a file-sized Python buffer."""
+def _local_object_data(path: Path, *, include_stat: bool = False):
+    """Read or map an existing object, optionally with its opened-file identity."""
     with path.open("rb") as stream:
-        if os.fstat(stream.fileno()).st_size >= VERIFY_PROGRESS_MIN_BYTES:
+        info = os.fstat(stream.fileno())
+        if info.st_size >= VERIFY_PROGRESS_MIN_BYTES:
             try:
                 mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
             except (OSError, ValueError):
                 pass
             else:
                 with mapped:
-                    yield mapped
+                    yield (mapped, info) if include_stat else mapped
                 return
-        yield stream.read()
+        data = stream.read()
+        yield (data, info) if include_stat else data
+
+@contextmanager
+def _preflight_local_object(path: Path, expected_hash: str, oodle: Oodle,
+                            rejected: dict[Path, RejectedLocalObject] | None):
+    with _local_object_data(path, include_stat=True) as (data, info):
+        try:
+            validate_shcc(data, expected_hash, oodle)
+        except RepairError as exc:
+            if rejected is not None:
+                rejected[path] = RejectedLocalObject(_file_signature(info), _single_line_console_text(exc))
+            yield None
+        else:
+            yield data
 
 def repair_object(
     *,
@@ -4205,6 +4267,7 @@ def repair_object(
     expected_size: int | None = None,
     overall_progress: OverallDownloadProgress | None = None,
     invalid_exact: tuple[Path, str] | None = None,
+    rejected: dict[Path, RejectedLocalObject] | None = None,
 ) -> tuple[str, str | None, int | None]:
     try:
         destination = local_path(content_root, name)
@@ -4212,8 +4275,10 @@ def repair_object(
         return "failed", _single_line_console_text(exc), None
     existed = destination.is_file()
 
-    if existed and invalid_exact is not None and destination == invalid_exact[0]:
-        message = f"[{label} repairing] Existing asset is invalid: {name} | {invalid_exact[1]}"
+    invalid_reason = (invalid_exact[1] if invalid_exact is not None and destination == invalid_exact[0]
+                      else _rejected_local_reason(rejected, destination))
+    if existed and invalid_reason is not None:
+        message = f"[{label} repairing] Existing asset is invalid: {name} | {invalid_reason}"
         if overall_progress is not None:
             with overall_progress.message_scope():
                 print(message)
@@ -4329,6 +4394,8 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
     scanned = 0
     try:
         for toc in tocs:
+            if _cache_namespace_from_package(toc.name[2:-4]) != "0":
+                continue
             for entry in iter_toc_entries(toc):
                 scanned += 1
                 if entry.logical_path.casefold() == "/packages.bin":
@@ -5659,10 +5726,13 @@ def repair_manifest_asset(
     base_group_type_hint: int | None = None,
     openwf_type_hint: int | None = None,
     overall_progress: OverallDownloadProgress | None = None,
+    rejected: dict[Path, RejectedLocalObject] | None = None,
 ) -> ManifestRepairResult:
     exact_object = _existing_exact_object(resolver, asset)
     invalid_exact: tuple[Path, str] | None = None
-    if exact_object is not None:
+    rejected_reason = (_rejected_local_reason(rejected, exact_object.path)
+                       if exact_object is not None else None)
+    if exact_object is not None and rejected_reason is None:
         try:
             with _local_object_data(exact_object.path) as existing:
                 validate_shcc(
@@ -5725,14 +5795,14 @@ def repair_manifest_asset(
         label=label,
         expected_size=asset.cdn_size if overall_progress is not None else None,
         overall_progress=overall_progress,
-        invalid_exact=invalid_exact,
+        invalid_exact=invalid_exact, rejected=rejected,
     )
     if status == "failed" and openwf_type_hint is not None and openwf_type_hint != type_id:
         fallback_name = cache_name(asset.logical_path, openwf_type_hint, asset.hash_b64, asset.namespace)
         fallback_status, fallback_detail, fallback_http = repair_object(
             content_root=content_root, name=fallback_name, expected_hash=asset.hash_b64,
             oodle=oodle, label=label, expected_size=asset.cdn_size if overall_progress is not None else None,
-            overall_progress=overall_progress, invalid_exact=invalid_exact,
+            overall_progress=overall_progress, invalid_exact=invalid_exact, rejected=rejected,
         )
         if fallback_status == "failed":
             fallback_detail = f"{fallback_detail or 'fallback failed'}; initial {name}: {detail or status}"
@@ -5754,6 +5824,7 @@ def _manifest_asset_download_preflight(
     base_type_hint: int | None = None,
     base_group_type_hint: int | None = None,
     openwf_type_hint: int | None = None,
+    rejected: dict[Path, RejectedLocalObject] | None = None,
 ) -> tuple[
     bool,
     ManifestRepairResult | None,
@@ -5762,8 +5833,8 @@ def _manifest_asset_download_preflight(
     invalid_exact_path: Path | None = None
     if exact_object is not None:
         try:
-            with _local_object_data(exact_object.path) as existing:
-                if verify_shcc(existing, asset.hash_b64, oodle):
+            with _preflight_local_object(exact_object.path, asset.hash_b64, oodle, rejected) as existing:
+                if existing is not None:
                     try:
                         existing_name = exact_object.path.relative_to(content_root).as_posix()
                     except ValueError:
@@ -5817,8 +5888,8 @@ def _manifest_asset_download_preflight(
     if not destination.is_file():
         return True, None
     try:
-        with _local_object_data(destination) as existing:
-            if verify_shcc(existing, asset.hash_b64, oodle):
+        with _preflight_local_object(destination, asset.hash_b64, oodle, rejected) as existing:
+            if existing is not None:
                 return False, ("present", source, name, None)
     except OSError:
         pass
@@ -5839,11 +5910,14 @@ def plan_manifest_downloads(
         ManifestRepairResult,
     ] | None = None,
     workers: int = 1,
+    rejected_objects: dict[ManifestAssetKey, dict[Path, RejectedLocalObject]] | None = None,
 ) -> tuple[list[ManifestAsset], int]:
     planned: list[ManifestAsset] = []
     total_bytes = 0
     def preflight(asset):
-        return _manifest_asset_download_preflight(
+        asset_key = asset.key
+        rejected = {} if rejected_objects is not None else None
+        result = _manifest_asset_download_preflight(
             asset,
             content_root=content_root,
             source_content_root=source_content_root if cached_results is not None else None,
@@ -5851,8 +5925,10 @@ def plan_manifest_downloads(
             resolver=resolver,
             base_type_hint=base_type_hints.get((asset.namespace, asset.logical_path)),
             base_group_type_hint=base_group_type_hints.get((_namespace_group(asset.namespace), asset.logical_path)),
-            openwf_type_hint=openwf_hints.get(asset.key),
+            openwf_type_hint=openwf_hints.get(asset_key),
+            rejected=rejected,
         )
+        return asset_key, result, rejected
 
     # A separate stripped export can copy verified buffers during planning.
     # Keep those writes and disk-full waits ordered; normal verification is read-only.
@@ -5860,11 +5936,12 @@ def plan_manifest_downloads(
     results = _ordered_worker_map(preflight, assets, active)
     progress = ActivityProgress("Planning downloads", len(assets))
     try:
-        for index, (asset, (needs_download, cached_result)) in enumerate(zip(assets, results), 1):
-            asset_key = asset.key
+        for index, (asset, (asset_key, (needs_download, cached_result), rejected)) in enumerate(zip(assets, results), 1):
             if cached_result is not None and cached_results is not None:
                 cached_results[asset_key] = cached_result
             if needs_download:
+                if rejected and rejected_objects is not None:
+                    rejected_objects[asset_key] = rejected
                 planned.append(asset)
                 total_bytes += asset.cdn_size
             if index == 1 or index % 256 == 0 or index == len(assets):
@@ -5929,6 +6006,7 @@ def repair_planned_manifest_downloads(
     openwf_hints: dict[ManifestAssetKey, int],
     overall_progress: OverallDownloadProgress,
     workers: int,
+    rejected_objects: dict[ManifestAssetKey, dict[Path, RejectedLocalObject]] | None = None,
 ) -> dict[ManifestAssetKey, ManifestRepairResult]:
     _validate_download_workers(workers)
     workers = min(workers, len(assets))
@@ -5963,6 +6041,7 @@ def repair_planned_manifest_downloads(
                 ),
                 openwf_type_hint=openwf_hints.get(asset_key),
                 overall_progress=overall_progress,
+                rejected=rejected_objects.get(asset_key) if rejected_objects else None,
             )
             if result[0] in {"present", "copied"}:
                 overall_progress.exclude_local(asset.cdn_size)
@@ -6358,9 +6437,6 @@ def run(
     target_packages_hash = _target_packages_hash(all_manifest_assets)
     del all_manifest_assets
 
-    observations = scan_existing_content_objects(content_root)
-    print(f"Existing patch CDN objects: {len(observations)}")
-
     packages_index: PackagesParentIndex | None = None
     try:
         packages_path, packages_type, packages_index = _load_packages_parent_index(
@@ -6381,16 +6457,6 @@ def run(
         raise
     except RepairError as exc:
         print(f"[Packages] Parent metadata unavailable: {_single_line_console_text(exc)}")
-
-    type_resolver = build_type_resolver(
-        target_root,
-        packages_index,
-        observations,
-        patch_types_only=patch_types_only,
-        type_cache=type_cache,
-        workers=download_workers,
-    )
-    del observations
 
     base_type_hints: dict[tuple[str, str], int] = {}
     base_group_type_hints: dict[tuple[str, str], int] = {}
@@ -6499,6 +6565,21 @@ def run(
         )
     openwf_hints = _openwf_type_hints(openwf_objects)
     del manifest_assets
+
+    # Do not keep the full base/manifest index alive while building patch type evidence.
+    observations = scan_existing_content_objects(content_root)
+    print(f"Existing patch CDN objects: {len(observations)}")
+
+    type_resolver = build_type_resolver(
+        target_root,
+        packages_index,
+        observations,
+        patch_types_only=patch_types_only,
+        type_cache=type_cache,
+        workers=download_workers,
+    )
+    del observations
+
     remaining_openwf = dict.fromkeys(openwf_objects)
     manifest_404_hint_count = 0
 
@@ -6520,6 +6601,7 @@ def run(
         ManifestAssetKey,
         ManifestRepairResult,
     ] = {}
+    rejected_objects: dict[ManifestAssetKey, dict[Path, RejectedLocalObject]] = {}
     planned_download_assets, planned_download_bytes = plan_manifest_downloads(
         repair_assets,
         content_root=repair_content_root,
@@ -6531,6 +6613,7 @@ def run(
         openwf_hints=openwf_hints,
         cached_results=preflight_results,
         workers=download_workers,
+        rejected_objects=rejected_objects,
     )
     planned_download_files = len(planned_download_assets)
     active_download_workers = min(download_workers, planned_download_files)
@@ -6573,6 +6656,7 @@ def run(
                 openwf_hints=openwf_hints,
                 overall_progress=overall_download_progress,
                 workers=download_workers,
+                rejected_objects=rejected_objects,
             )
         finally:
             overall_download_progress.finish()
@@ -6584,7 +6668,7 @@ def run(
             f"{overall_download_progress.files_total} files"
         )
 
-    del planned_download_assets
+    del planned_download_assets, rejected_objects
 
     manifest_present = 0
     manifest_copied = 0

@@ -522,6 +522,8 @@ u32 type field
 ```
 
 Only the low 16 bits of the type field are currently used as the CDN/cache type hint.
+Uncompressed H entries of at least 64 KiB need only a 4 KiB prefix if the full
+CommonHeader metadata fits; otherwise read the full entry. TOC bounds are checked in both cases.
 
 ### Hash comparison is more fundamental than type parsing
 
@@ -752,7 +754,8 @@ Captured patches can accumulate stale objects. When the target root manifest lis
 `/Packages.bin`, only candidates with that exact hash are considered. If no target
 hash is listed, selection retains the integrity-based ambiguity check. Matching
 filenames must still pass SHCC/container verification and have the expected embedded
-hash before the selected Packages payload is parsed.
+hash before the selected Packages payload is parsed. Installed-cache extraction
+considers only the root Windows namespace, not localized or graphics variants.
 
 Behavior:
 
@@ -918,9 +921,9 @@ source patch in this mode.
   Verified stripped exports may be copied from the same preflight buffer or mapping.
   Large local objects and manifests are memory-mapped; compressed SHCC chunks
   use views and copy only individual Oodle blocks.
-  A planning call without a result consumer remains read-only. Free rejected buffers before
-  downloading replacements or retrying failed verification. No persistent
-  verification cache based on timestamps.
+  A planning call without a result consumer remains read-only. Reuse failed integrity
+  checks only within the same repair, provided the opened-file identity and metadata
+  have not changed. Retry read errors; keep no persistent verification cache.
 - CDN: `https://content.warframe.com/`. PyCURL/libcurl, up to 3 attempts,
   30-second connection timeout, low-speed limit 1 B/s for 30 seconds, up to
   5 redirects, normal TLS verification. Retry HTTP 408/425/429/500/502/503/504
