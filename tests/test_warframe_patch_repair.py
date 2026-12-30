@@ -206,6 +206,62 @@ class PackagesSelectionTests(unittest.TestCase):
                     with self.assertRaises(repair.PackagesAmbiguityError):
                         repair._load_packages_parent_index(content_root, object())
 
+    def test_target_packages_hash_uses_only_root_namespace(self):
+        digest = bytes(range(16))
+        asset = repair.ManifestAsset("0", "service", "/Packages.bin", digest, 0)
+        localized = repair.ManifestAsset("0_en", "service", "/Packages.bin", bytes(16), 0)
+        self.assertEqual(repair._target_packages_hash([asset, localized, asset]), repair.b64m_encode(digest))
+        self.assertIsNone(repair._target_packages_hash([localized]))
+        conflicting = repair.ManifestAsset("0", "packed", "/Packages.bin", bytes(16), 0)
+        with self.assertRaises(repair.PackagesAmbiguityError):
+            repair._target_packages_hash([asset, conflicting])
+
+    def test_manifest_hash_selects_target_before_packages_version_parsing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stale = bytes(range(16))
+            target = bytes(range(16, 32))
+            self._make_object(root, 0x10, stale, b"old-v46")
+            expected = self._make_object(root, 0x11, target, b"target-v47")
+
+            with patch.object(repair, "shcc_header_and_hash",
+                              return_value=(packages_header(47), target)) as decode, \
+                    redirect_stdout(io.StringIO()):
+                with self.assertRaises(repair.UnsupportedPackagesVersionError):
+                    repair._load_packages_parent_index(root, object(), expected_hash=repair.b64m_encode(target))
+                self.assertEqual(decode.call_args.args[0], b"target-v47")
+                decode.assert_called_once()
+
+            # When the target version is supported, it is selected even if
+            # the stale capture is independently integrity-valid.
+            index = repair.PackagesParentIndex(46, 1, {"/A": "/B"}, "v46 directory-block", 1)
+            with patch.object(repair, "shcc_header_and_hash", return_value=(packages_header(46), target)) as decode, \
+                    patch.object(repair, "_read_packages_parent_index", return_value=index), redirect_stdout(io.StringIO()):
+                path, type_id, parsed = repair._load_packages_parent_index(
+                    root, object(), expected_hash=repair.b64m_encode(target))
+                self.assertEqual((path, type_id, parsed), (expected, 0x11, index))
+                self.assertEqual(decode.call_args.args[0], b"target-v47")
+                decode.assert_called_once()
+
+    def test_manifest_hash_rejects_stale_only_and_conflicting_target_types(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stale = bytes(range(16))
+            target = bytes(range(16, 32))
+            self._make_object(root, 0x10, stale, b"stale")
+            with patch.object(repair, "shcc_header_and_hash") as decode, redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(repair.RepairError, "matches target manifest hash"):
+                    repair._load_packages_parent_index(root, object(), expected_hash=repair.b64m_encode(target))
+                decode.assert_not_called()
+
+            self._make_object(root, 0x10, target, b"first")
+            self._make_object(root, 0x11, target, b"second")
+            with patch.object(repair, "shcc_header_and_hash", return_value=(packages_header(46), target)), \
+                    patch.object(repair, "_read_packages_parent_index") as parse, redirect_stdout(io.StringIO()):
+                with self.assertRaises(repair.PackagesAmbiguityError):
+                    repair._load_packages_parent_index(root, object(), expected_hash=repair.b64m_encode(target))
+                parse.assert_not_called()
+
     def test_single_unsupported_packages_version_is_fatal(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             content_root = Path(temp)
@@ -295,8 +351,9 @@ class SeededPackagesTests(unittest.TestCase):
         self.assertEqual(repair._locate_packages_seeded(data), (46, 1, offset))
         with patch.object(repair, "_parse_packages_v46_entity_table",
                           wraps=repair._parse_packages_v46_entity_table) as parse:
-            self.assertEqual(repair._read_packages_parent_index(data).parents,
-                             {"/Lotus/Child": "/Lotus/Parent"})
+            index = repair._read_packages_parent_index(data)
+            self.assertIn("seeded", index.layout)
+            self.assertEqual(index.parents, {"/Lotus/Child": "/Lotus/Parent"})
         self.assertEqual(parse.call_count, 1)
 
     def test_v46_dictionary_fallback_remains_available(self):
@@ -307,8 +364,9 @@ class SeededPackagesTests(unittest.TestCase):
         old_layout += struct.pack("<I", 1) + bytes(15) + data[offset:]
         with self.assertRaises(repair.RepairError):
             repair._locate_packages_seeded(old_layout)
-        self.assertEqual(repair._read_packages_parent_index(old_layout).parents,
-                         {"/Lotus/Child": "/Lotus/Parent"})
+        index = repair._read_packages_parent_index(old_layout)
+        self.assertIn("dictionary fallback", index.layout)
+        self.assertEqual(index.parents, {"/Lotus/Child": "/Lotus/Parent"})
 
     def test_seeded_new_version_diagnostic_does_not_enable_repair(self):
         data, offset = self.fixture(47)

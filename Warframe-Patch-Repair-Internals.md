@@ -882,31 +882,29 @@ false-positive table starts, not against changes in the total file size.
 
 # 15. Packages.bin selection, ambiguity and version gating
 
-Captured patches can accumulate stale objects. Selection therefore happens in two separate
-phases:
-
-1. validate each candidate object's SHCC/container integrity and verify that the embedded target
-   hash matches the `Packages.bin!TYPE_HASH` filename;
-2. only after object selection is unambiguous, parse the selected Packages payload format.
+Captured patches can accumulate stale objects. When the target root manifest lists
+`/Packages.bin`, only candidates with that exact hash are considered. If no target
+hash is listed, selection retains the integrity-based ambiguity check. Matching
+filenames must still pass SHCC/container verification and have the expected embedded
+hash before the selected Packages payload is parsed.
 
 Behavior:
 
 ```text
-0 integrity-valid -> Packages evidence unavailable; continue with other evidence
-1 integrity-valid -> parse that one object's Packages version/layout
->1 integrity-valid -> fatal PackagesAmbiguityError before format parsing
-1 valid object with unsupported version -> fatal UnsupportedPackagesVersionError
-1 valid supported-version object whose validated layout cannot be parsed -> fatal UnsupportedPackagesLayoutError
+0 integrity-valid target candidates -> Packages evidence unavailable; continue with other evidence
+1 integrity-valid target candidate -> parse that object's Packages version/layout
+>1 integrity-valid target candidate -> fatal PackagesAmbiguityError before format parsing
+1 valid target with unsupported version -> fatal UnsupportedPackagesVersionError
+1 valid supported-version target whose layout cannot be parsed -> fatal UnsupportedPackagesLayoutError
 ```
 
-The order matters. If a stale U44 v46 object and a current future v47 object are both intact, the
-repairer must **not** discard the v47 object merely because its parser is unsupported and then
-silently choose the stale v46 object. Both are valid captured target candidates, so the capture is
-ambiguous and must be cleaned first.
+A stale v46 object cannot substitute for an unsupported v47 target. Without a
+manifest hash, multiple integrity-valid candidates remain ambiguous. The console
+reports the locator used, entity count, indexed paths, directory blocks and
+whether the target manifest hash matched.
 
-Propagate ambiguity, unsupported-version and unsupported-layout errors through
-the normal run path. Only missing or integrity-broken Packages evidence is
-non-fatal.
+Missing or integrity-broken Packages evidence remains non-fatal; ambiguity,
+unsupported versions and unsupported layouts propagate through the normal run.
 
 ---
 

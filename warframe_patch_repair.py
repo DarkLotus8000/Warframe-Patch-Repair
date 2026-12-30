@@ -1951,7 +1951,7 @@ def build_type_resolver(
     exe_path = find_warframe_exe(target_root)
     if exe_path is not None:
         try:
-            print(f"[Types] Extracting current-build cache type mappings from: {_display_path(exe_path)}")
+            print(f"[Types] Loading current-build cache type mappings for: {_display_path(exe_path)}")
             if type_cache is None:
                 current_tables = extract_type_tables_from_exe(exe_path)
             else:
@@ -4948,8 +4948,10 @@ def _read_packages_parent_index_v46(data: bytes) -> PackagesParentIndex:
         version, entity_count, _, parents, directory_blocks = _parse_packages_seeded(
             data, collect_parents=True
         )
+        locator = "seeded"
     except RepairError:
         version, entity_count, table_offset = _locate_packages_v46(data)
+        locator = "dictionary fallback"
         parents, directory_blocks, _end_offset = _parse_packages_v46_entity_table(
             data, table_offset, entity_count, collect_parents=True
         )
@@ -4958,7 +4960,7 @@ def _read_packages_parent_index_v46(data: bytes) -> PackagesParentIndex:
         version=version,
         entity_count=entity_count,
         parents=parents,
-        layout=f"v{version} directory-block",
+        layout=f"v{version} directory-block ({locator})",
         directory_blocks=directory_blocks,
     )
 
@@ -5000,15 +5002,28 @@ def _find_packages_objects(content_root: Path) -> list[tuple[Path, re.Match[str]
     found.sort(key=lambda item: item[0].name.casefold())
     return found
 
+def _target_packages_hash(assets: Iterable[ManifestAsset]) -> str | None:
+    hashes = {asset.manifest_hash for asset in assets
+              if asset.namespace == "0" and asset.logical_path == "/Packages.bin"}
+    if len(hashes) > 1:
+        raise PackagesAmbiguityError("Target manifests list conflicting root Packages.bin hashes.")
+    return b64m_encode(next(iter(hashes))) if hashes else None
+
 def _load_packages_parent_index(
     content_root: Path,
     oodle: Oodle,
+    *,
+    expected_hash: str | None = None,
 ) -> tuple[Path, int, PackagesParentIndex]:
     candidates = _find_packages_objects(content_root)
     if not candidates:
         raise RepairError(
             "No captured OpenWF Content/0/Packages.bin!TYPE_HASH object was found."
         )
+    if expected_hash is not None:
+        candidates = [(path, match) for path, match in candidates if match.group("hash") == expected_hash]
+        if not candidates:
+            raise RepairError(f"No captured Packages.bin matches target manifest hash {expected_hash}.")
 
     errors: list[str] = []
     integrity_valid: list[tuple[Path, int, bytes]] = []
@@ -5039,11 +5054,11 @@ def _load_packages_parent_index(
                     header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
                 finally:
                     del data
-                expected_hash = match.group("hash")
+                filename_hash = match.group("hash")
                 actual_hash = b64m_encode(digest)
-                if actual_hash != expected_hash:
+                if actual_hash != filename_hash:
                     errors.append(
-                        f"{path.name}: SHCC hash mismatch (expected {expected_hash}, got {actual_hash})"
+                        f"{path.name}: SHCC hash mismatch (expected {filename_hash}, got {actual_hash})"
                     )
                     del header
                     continue
@@ -6079,6 +6094,7 @@ def run(
         openwf_objects, section_filtered_404s = _filter_openwf_by_section(
             openwf_objects, all_manifest_assets, manifest_assets, section_mode
         )
+    target_packages_hash = _target_packages_hash(all_manifest_assets)
     del all_manifest_assets
 
     observations = scan_existing_content_objects(content_root)
@@ -6086,11 +6102,15 @@ def run(
 
     packages_index: PackagesParentIndex | None = None
     try:
-        packages_path, packages_type, packages_index = _load_packages_parent_index(content_root, oodle)
+        packages_path, packages_type, packages_index = _load_packages_parent_index(
+            content_root, oodle, expected_hash=target_packages_hash
+        )
         print(
             f"[Packages] Parent index: {packages_path.name} | "
             f"type 0x{packages_type:X} | {packages_index.layout} | "
-            f"{len(packages_index.parents)} parent links"
+            f"{packages_index.entity_count} entities | {len(packages_index.parents)} indexed paths | "
+            f"{packages_index.directory_blocks} directory blocks"
+            + (" | target hash matches" if target_packages_hash is not None else " | target hash not listed")
         )
     except (
         PackagesAmbiguityError,
