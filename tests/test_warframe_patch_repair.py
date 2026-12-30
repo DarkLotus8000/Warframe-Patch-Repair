@@ -14,7 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = PROJECT_ROOT / "warframe_patch_repair.py"
@@ -3480,6 +3480,50 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertIn(fake_curl.XFERINFOFUNCTION, fake_curl.handles[0].history[0])
         self.assertEqual(fake_curl.handles[0].options, {})
         self.assertEqual(progress.completed, 0)
+
+    def test_warning_prefix_uses_yellow_with_windows_console_handle(self):
+        class Console(io.StringIO):
+            def isatty(self):
+                return True
+
+            def fileno(self):
+                return 42
+
+        stream = Console()
+        msvcrt = Mock()
+        msvcrt.get_osfhandle.return_value = 0x123456789
+        kernel32 = Mock()
+
+        def get_mode(handle, mode):
+            self.assertEqual(handle.value, 0x123456789)
+            mode._obj.value = 0
+            return 1
+
+        kernel32.GetConsoleMode.side_effect = get_mode
+        kernel32.SetConsoleMode.return_value = 1
+        with patch.object(repair.os, "name", "nt"), \
+                patch.dict(sys.modules, {"msvcrt": msvcrt}), \
+                patch.object(repair.ctypes, "WinDLL", return_value=kernel32, create=True), \
+                patch.object(repair, "_COLOR_SUPPORT", {}), patch.dict(repair.os.environ):
+            repair.os.environ.pop("NO_COLOR", None)
+            repair.print_warning("sample", prefix="[H.Cache]", file=stream)
+            repair.print_warning("another", file=stream)
+            msvcrt.get_osfhandle.assert_called_once_with(42)
+            kernel32.SetConsoleMode.assert_called_once()
+            handle, mode = kernel32.SetConsoleMode.call_args.args
+            self.assertEqual(handle.value, 0x123456789)
+            self.assertEqual(mode, 5)
+            self.assertEqual(stream.getvalue(), "[H.Cache] \x1b[93mWARNING:\x1b[0m sample\n"
+                                                "\x1b[93mWARNING:\x1b[0m another\n")
+
+    def test_warning_remains_plain_when_redirected_or_color_disabled(self):
+        stream = io.StringIO()
+        repair.print_warning("sample", file=stream)
+        self.assertEqual(stream.getvalue(), "WARNING: sample\n")
+        with patch.dict(repair.os.environ, {"NO_COLOR": "1"}), \
+                patch.object(stream, "isatty", return_value=True):
+            repair.print_warning("disabled", file=stream)
+        self.assertEqual(stream.getvalue(), "WARNING: sample\nWARNING: disabled\n")
 
     def test_redirected_output_not_colored_from_stale_stream_cache(self) -> None:
         buffer = io.StringIO()

@@ -82,6 +82,7 @@ ANSI_YELLOW = "\x1b[93m"
 ANSI_RED = "\x1b[91m"
 ANSI_CYAN = "\x1b[36m"
 ANSI_RESET = "\x1b[0m"
+ENABLE_PROCESSED_OUTPUT = 0x0001
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _COLOR_SUPPORT: dict[int, bool] = {}
 
@@ -102,20 +103,19 @@ def _enable_console_colors(stream) -> bool:
         return True
 
     try:
-        handle_id = -12 if stream is sys.stderr else -11
-        handle = ctypes.windll.kernel32.GetStdHandle(handle_id)
-        mode = ctypes.c_uint()
-        if not ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        import msvcrt
+
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        mode = ctypes.c_uint32()
+        flags = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             supported = False
-        elif mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+        elif mode.value & flags == flags:
             supported = True
         else:
-            supported = bool(
-                ctypes.windll.kernel32.SetConsoleMode(
-                    handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                )
-            )
-    except (AttributeError, OSError):
+            supported = bool(kernel32.SetConsoleMode(handle, mode.value | flags))
+    except (AttributeError, OSError, ValueError):
         supported = False
 
     _COLOR_SUPPORT[key] = supported
