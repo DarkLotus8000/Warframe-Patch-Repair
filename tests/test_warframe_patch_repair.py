@@ -732,7 +732,7 @@ class ResearchMetadataTests(unittest.TestCase):
 
     def test_extract_modes_reject_explicit_default_worker_count(self):
         for mode in ("--extract-metadata", "--extract-packages"):
-            for option in ("-w", "--download-workers", "--download-threads"):
+            for option in ("-w", "--workers", "--download-workers", "--download-threads"):
                 argv = ["repair", "game", mode, "out", option, "2"]
                 with self.subTest(mode=mode, option=option), patch.object(sys, "argv", argv), \
                         patch.object(repair, "dump_research_metadata") as metadata, \
@@ -808,6 +808,39 @@ class BaseComparisonTests(unittest.TestCase):
             self.assertEqual([call.args[0].offset for call in read.call_args_list], [0, 16])
             self.assertIsNone(base._stream)
 
+    def test_parallel_base_matches_serial_across_batches_and_tocs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            digest = bytes(range(16))
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            entries = []
+            for index in range(260):
+                name = f"Asset{index}"
+                entries.append(repair.TOC_ENTRY.pack(index * 16, 1, 16, 16, 0, 0, name.encode()))
+            (root / "H.Misc.toc").write_bytes(toc + b"".join(reversed(entries)))
+            (root / "H.Misc.cache").write_bytes(digest * 260)
+            (root / "H.Other.toc").write_bytes(toc + repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"Asset0"))
+            (root / "H.Other.cache").write_bytes(bytes(16))
+            assets = [self.asset(f"Asset{i}", digest if i % 2 else bytes(16)) for i in range(260)]
+            assets.extend([self.asset("Asset0", digest), self.asset("Missing", digest)])
+            keys = {(a.namespace, a.logical_path) for a in assets}
+            with redirect_stdout(io.StringIO()):
+                serial = repair.BaseHeaderCache(root, keys, object(), workers=1)
+                parallel = repair.BaseHeaderCache(root, keys, object(), workers=4)
+                expected = repair.classify_manifest_against_base(assets, serial)
+                with patch.object(repair, "_read_cache_entry_from_stream",
+                                  wraps=repair._read_cache_entry_from_stream) as read:
+                    actual = repair.classify_manifest_against_base(assets, parallel, workers=4)
+            self.assertEqual(actual, expected)
+            self.assertEqual(parallel.entries, serial.entries)
+            self.assertEqual(parallel.type_hint_errors, serial.type_hint_errors)
+            self.assertEqual(parallel.read_errors, serial.read_errors)
+            self.assertEqual(len(read.call_args_list), 261)
+            offsets = [call.args[0].offset for call in read.call_args_list
+                       if call.args[0].cache_path.name == "H.Misc.cache"]
+            self.assertEqual(offsets, list(range(0, 260 * 16, 16)))
+            self.assertIsNone(parallel._stream)
+
     def test_single_base_entries_and_duplicate_paths_keep_all_candidates(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -852,11 +885,14 @@ class BaseComparisonTests(unittest.TestCase):
             (root / "H.Misc.toc").write_bytes(toc)
             assets = [self.asset("A", digest), self.asset("A", bytes(16)),
                       self.asset("Missing", bytes(16))]
-            base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/Missing")}, object())
-            with redirect_stdout(io.StringIO()):
-                changed, unchanged, unknown, hints = repair.classify_manifest_against_base(assets, base)
-            self.assertEqual(changed, [])
-            self.assertEqual((unchanged, unknown, hints), (1, 2, {}))
+            for workers in (1, 4):
+                base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/Missing")}, object(), workers=workers)
+                with redirect_stdout(io.StringIO()):
+                    changed, unchanged, unknown, hints = repair.classify_manifest_against_base(
+                        assets, base, workers=workers
+                    )
+                self.assertEqual(changed, [])
+                self.assertEqual((unchanged, unknown, hints), (1, 2, {}))
 
 class TypeEvidenceTests(unittest.TestCase):
     @staticmethod
@@ -1021,6 +1057,33 @@ class TypeEvidenceTests(unittest.TestCase):
         self.assertEqual(repair._cache_namespace_from_package("H.Misc_en"), "0_en")
 
 class OptionalExeExtractionTests(unittest.TestCase):
+    def test_exe_branches_overlap_with_independent_evaluator_state(self):
+        extractor = repair._WarframeTypeExtractor.__new__(repair._WarframeTypeExtractor)
+        extractor.capstone = Mock()
+        extractor.md = object()
+        extractor.img = b"shared image"
+        extractor._getter_results = {1: 2}
+        extractor._factory_vtables = {3: 4}
+        barrier = threading.Barrier(2, timeout=3)
+
+        def rows(instance):
+            self.assertIs(instance, extractor)
+            barrier.wait()
+            return []
+
+        def types(instance):
+            self.assertIsNot(instance, extractor)
+            self.assertIs(instance.img, extractor.img)
+            self.assertIsNot(instance.md, extractor.md)
+            self.assertEqual(instance._getter_results, {})
+            self.assertEqual(instance._factory_vtables, {})
+            barrier.wait()
+            return {}
+
+        with patch.object(repair._WarframeTypeExtractor, "extension_rows", rows), \
+                patch.object(repair._WarframeTypeExtractor, "native_types", types):
+            self.assertEqual(extractor.extract(4), repair.ExeTypeTables([], {}))
+
     def test_unexpected_extractor_exception_is_normalized(self) -> None:
         class BrokenExtractor:
             def __init__(self, _path: Path):
@@ -1197,6 +1260,23 @@ class ManifestHeaderTests(unittest.TestCase):
             self.assertEqual(failures, 1)
             self.assertEqual([asset.namespace for asset in assets], ["0", "0_en"])
             self.assertEqual([asset.logical_path for asset in assets], ["/Example.bin"] * 2)
+
+    def test_parallel_manifest_parsing_preserves_capture_order(self):
+        digest = bytes(range(16))
+        barrier = threading.Barrier(2, timeout=3)
+        manifests = []
+        for family in ("Windows", "Windows_de"):
+            path = Path("0") / f"B.Cache.{family}.bin!E_{repair.b64m_encode(digest)}"
+            manifests.append((path, repair.MANIFEST_RE.fullmatch(path.name)))
+
+        def read(path, *_):
+            barrier.wait()
+            return single_service_manifest("/Example.bin", digest, 1)
+
+        with patch.object(repair, "_read_manifest_header", side_effect=read), redirect_stdout(io.StringIO()):
+            assets, failures = repair.collect_manifest_assets(manifests, object(), workers=2)
+        self.assertEqual(failures, 0)
+        self.assertEqual([asset.namespace for asset in assets], ["0", "0_de"])
 
     def test_collect_manifest_assets_propagates_unsupported_version(self) -> None:
         class DummyOodle:
@@ -1858,7 +1938,7 @@ class HCacheCompletionTests(unittest.TestCase):
             ({}, "Base path is required"),
             ({"patch_types_only": True, "section_mode": "invalid"}, "Unknown manifest section mode"),
             ({"patch_types_only": True, "stripped_output": Path("out")}, "Custom stripped output requires only-stripped mode"),
-            ({"patch_types_only": True, "download_workers": 0}, "Download workers must be between"),
+            ({"patch_types_only": True, "download_workers": 0}, "Workers must be between"),
         )
 
         with patch.object(
@@ -2719,6 +2799,33 @@ class DownloadPlanningTests(unittest.TestCase):
         )
         verifier.assert_called_once()
 
+    def test_parallel_preflight_preserves_plan_order(self):
+        assets = [repair.ManifestAsset("0", "packed", f"/{i}.bin", bytes(16), i + 1)
+                  for i in range(4)]
+        barrier = threading.Barrier(2, timeout=3)
+
+        def verify(asset, **kwargs):
+            barrier.wait()
+            return True, None
+
+        with patch.object(repair, "_manifest_asset_download_preflight", side_effect=verify), \
+                redirect_stdout(io.StringIO()):
+            actual = repair.plan_manifest_downloads(
+                assets, content_root=Path("patch"), oodle=object(),
+                resolver=repair.TypeResolver(None, None, None),
+                base_type_hints={}, base_group_type_hints={}, openwf_hints={}, workers=2,
+            )
+        self.assertEqual(actual, (assets, 10))
+
+    def test_oodle_cli_default_and_overrides(self):
+        for options, expected in (([], None), (["--parallel-oodle"], True),
+                                  (["--serial-oodle"], False), (["--no-parallel-oodle"], False)):
+            with self.subTest(options=options), \
+                    patch.object(sys, "argv", ["repair", "patch", "base", *options]), \
+                    patch.object(repair, "run", return_value=0) as runner:
+                self.assertEqual(repair.main(), 0)
+                self.assertIs(runner.call_args.kwargs["parallel_oodle"], expected)
+
     def test_short_download_workers_option_forwards_value(self) -> None:
         argv = ["warframe_patch_repair.py", "patch", "base", "-w", "4"]
         with patch.object(repair.sys, "argv", argv), patch.object(
@@ -2731,7 +2838,7 @@ class DownloadPlanningTests(unittest.TestCase):
         self.assertEqual(runner.call_args.kwargs["download_workers"], 4)
 
     def test_download_worker_aliases_and_boundaries(self) -> None:
-        for option in ("-w", "--download-workers", "--download-threads"):
+        for option in ("-w", "--workers", "--download-workers", "--download-threads"):
             for value in (1, 2, 1024):
                 argv = ["warframe_patch_repair.py", "patch", "base", option, str(value)]
                 with self.subTest(option=option, value=value), patch.object(
@@ -2740,10 +2847,12 @@ class DownloadPlanningTests(unittest.TestCase):
                     self.assertEqual(repair.main(), 0)
                     self.assertEqual(runner.call_args.kwargs["download_workers"], value)
 
-        with patch.object(repair.sys, "argv", ["warframe_patch_repair.py", "patch", "base"]), \
-                patch.object(repair, "run", return_value=0) as runner:
-            self.assertEqual(repair.main(), 0)
-            self.assertEqual(runner.call_args.kwargs["download_workers"], 2)
+        for cores, expected in ((12, 12), (1, 1), (None, 1), (2048, 1024)):
+            with self.subTest(cores=cores), patch.object(repair.os, "cpu_count", return_value=cores), \
+                    patch.object(repair.sys, "argv", ["warframe_patch_repair.py", "patch", "base"]), \
+                    patch.object(repair, "run", return_value=0) as runner:
+                self.assertEqual(repair.main(), 0)
+                self.assertEqual(runner.call_args.kwargs["download_workers"], expected)
 
     def test_type_cache_cli_default_override_and_disable(self) -> None:
         default = Path(repair.__file__).resolve().parent / "TypeCache"

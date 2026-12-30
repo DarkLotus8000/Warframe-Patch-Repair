@@ -1,8 +1,6 @@
 # Warframe/OpenWF Update Patch Repair Internals
 
-Maintainer and reverse-engineering reference. The standalone repairer was validated
-primarily against U44.0.1–0.3. U45 and later require real-file verification before
-format gates are widened. See [README.md](README.md) for CLI usage and requirements.
+Format and implementation reference. See [README.md](README.md) for CLI usage and requirements.
 
 # 1. Repair scope
 
@@ -12,8 +10,6 @@ Steam base; recover changed/new objects plus the observed FontCache exception.
 Use captured objects, Packages.bin, matching EXE, original-base hints and an optional
 current-session OpenWF log to resolve missing type IDs. Never substitute a different
 build's bytes or fabricate metadata simply to make repair succeed.
-
----
 
 # 2. Storage representations
 
@@ -27,8 +23,6 @@ build's bytes or fabricate metadata simply to make repair succeed.
   installed target is not required.
 - CDN/OpenWF object: namespace + logical path + numeric type + modified-base64 hash
   (see §3). Installed metadata extraction is a separate research operation.
-
----
 
 # 3. CDN object naming and modified base64
 
@@ -59,8 +53,6 @@ construct the exact CDN object path.
 
 This separation is the central reason the repair problem is difficult: the target manifests
 can tell us the path and hash while still leaving us without the type number.
-
----
 
 # 4. Namespaces: normal, language, DX11 and DX12
 
@@ -107,8 +99,6 @@ The U44 captures had no separate LanguageVO/VO manifest family. Dialog/audio
 paths occur in Windows language manifests; an observed `_en.wav` owned by
 Windows_zh belongs to namespace 0_zh. LanguageVO is launcher/runtime context,
 not a new namespace grammar.
-
----
 
 # 5. Target B.Cache manifests
 
@@ -229,37 +219,19 @@ as 15 must stop the repair before entry interpretation rather than being counted
 manifest parse failure and ignored. Likewise, unexplained trailing bytes are rejected even when
 they are zero: exact payload consumption is part of the observed U44 layout.
 
-## 5.2 Why the section name is retained
+## 5.2 Section ownership
 
-The section is retained because CLI behavior depends on it:
-
-- default: service + packed + stripped;
-- `--no-stripped`: service + packed only;
-- `--only-stripped`: stripped only.
-
-The final report also breaks results down by section.
+Default repair includes service, packed and stripped sections; filters and final reports
+retain that distinction.
 
 ## 5.3 Duplicate entries
 
-Manifest objects are deduplicated by:
+Deduplicate by `(namespace, logical_path, manifest_hash)`.
 
-```text
-(namespace, logical_path, manifest_hash)
-```
+## 5.4 Duplicate manifest families
 
-A duplicate occurrence is not automatically an error because the same target object can be
-referenced more than once.
-
-## 5.4 Multiple manifests for one family are different
-
-The script refuses to continue if the capture contains more than one target manifest for the
-same cache family/language.
-
-For example, two different captured `B.Cache.Windows.bin!TYPE_HASH` objects would make it
-unclear which target build is being repaired.
-
-The repairer does **not** merge them and does **not** choose the newest filesystem timestamp.
-That would turn stale capture debris into silent target-build selection.
+Multiple captured target manifests for one cache family/language make the target
+ambiguous. Reject them rather than merging or choosing by filesystem timestamp.
 
 ## 5.5 H.Cache meta-manifest completion
 
@@ -274,13 +246,10 @@ captured B.Cache files. For U44 that is type `E`, producing:
 https://origin.warframe.com/origin/00000000/0/H.Cache.bin!E_---------------------w
 ```
 
-Older target builds can therefore use their observed manifest type instead of forcing `E`. A
-captured/local H.Cache object is preferred when available. The official DE object is used only
-when the local copy is missing, unreadable, or does not match the captured target evidence. Both
-captured/local and official H.Cache inputs are capped at 16 MiB before decoding. Official responses
-check both Content-Length and actual streamed bytes; local files are size-checked and read through the
-same fixed upper bound. This prevents a broken or unexpected input from consuming unbounded memory
-before verification.
+Use the observed manifest type for older builds too. Prefer verified local H.Cache;
+fetch the official object only when local evidence is absent, unreadable or mismatched.
+Cap both local and streamed official inputs at 16 MiB, checking file size or
+Content-Length as well as actual bytes.
 
 The sentinel filename deliberately does not carry H.Cache's real object hash. The repairer
 therefore verifies its SHCC CRC32C and recomputes the embedded H-only object hash from the
@@ -298,20 +267,13 @@ no missing B.Cache files are downloaded from it. When all overlaps match, H.Cach
 authoritative family inventory for that target and the repairer downloads each missing B.Cache
 object by its exact H.Cache hash before parsing target assets.
 
-The `/B.Cache.Windows.bin` entry is also the cache-manifest/build hash used by OpenWF. Printing
-that value is useful diagnostics, but the repairer does not rely on that single entry alone when
-other captured B.Cache hashes are available; all overlaps must agree.
+The `/B.Cache.Windows.bin` hash identifies the build in OpenWF; all captured overlaps
+must still agree. H.Cache recovers omitted families (e.g. language assets captured
+without a fresh B.Cache request) without guessing the family list.
 
-This design fixes an important passive-capture limitation: the launcher can request individual
-`0_<language>` assets without re-requesting that language's B.Cache manifest during the same
-NCT session. H.Cache allows the standalone repairer to recover those omitted manifests without
-guessing a language list or silently mixing builds.
-
-A valid captured H.Cache can also bootstrap a capture with **zero initial B.Cache manifests**.
-In that case there is no overlap set to compare, so the script trusts only the captured/local
-H.Cache after its SHCC CRC and embedded self-hash verify; it does not fetch a live official
-H.Cache and guess that it belongs to an otherwise unidentified historical target. The captured
-H.Cache then supplies the complete B.Cache family inventory and exact target hashes.
+With zero captured B.Cache manifests, only a CRC- and self-hash-verified local
+H.Cache may bootstrap recovery; never assume the live sentinel identifies the
+historical target.
 
 If no H.Cache candidate can be verified, the script may continue best-effort with the B.Cache
 manifests that are already present, but manifest coverage is explicitly marked `unverified`.
@@ -319,8 +281,6 @@ Unverified coverage forces an incomplete/non-zero result even if all discovered
 assets succeed. A captured B.Cache with an unreadable SHCC or mismatched embedded
 hash is recovered by exact object name only after H.Cache verifies the target
 coverage. Unsupported decoded versions/layouts are not retried as corruption.
-
----
 
 # 6. SHCC containers and object verification
 
@@ -387,26 +347,13 @@ The repairer validates this representation by:
 6. decoding the SHCC header chunk;
 7. comparing the embedded hash with the exact expected target hash.
 
-### Important U44 lesson
+### Wrapped SHCC verification
 
-The decompressed inner representation is **not required to contain another ordinary `0x52`
-footer/CRC**.
+Real U44 samples show that the decompressed inner representation need not have
+an ordinary `0x52` footer/CRC:
 
-Earlier reasoning assumed that the wrapper contained a complete ordinary SHCC object. Real
-U44 samples showed that treating trailing inner payload bytes as a second footer causes valid
-objects to be rejected.
-
-Therefore the current rule is:
-
-```text
-normal direct SHCC:
-    verify inner 0x52 CRC + target hash
-
-0x43 whole-object wrapper:
-    verify outer 0x43 CRC + successful SHCC unwrap + target hash
-```
-
-Do not change this back unless later samples prove a different representation.
+- Direct SHCC: verify inner `0x52` CRC and target hash.
+- Whole-object wrapper: verify outer `0x43` CRC, successful unwrap and target hash.
 
 ## 6.3 SHCC chunk types currently handled
 
@@ -419,27 +366,10 @@ chunk type 2 -> Oodle-compressed
 
 Any other chunk type is rejected rather than guessed.
 
-That is another future-build checkpoint.
-
----
-
 # 7. Oodle runtime policy
 
-The full repair bundle contains:
-
-```text
-oo2core_9.dll
-```
-
-next to the Python script.
-
-The repairer intentionally:
-
-- does not download Oodle at runtime;
-- does not search a Warframe installation for a random Oodle DLL;
-- does not search LocalAppData or the system path;
-- verifies the bundled DLL's exact expected size;
-- verifies its pinned SHA-256 before loading it.
+Load only the bundled `oo2core_9.dll` beside the script, verifying its pinned
+size and SHA-256. Do not fetch it or search installations/system paths.
 
 Current pinned values in the source are:
 
@@ -448,9 +378,6 @@ size:   582656 bytes
 SHA256: 19452ae1abae65e1305d3818354d4fae7b1200294322f0d9c6d5ddeb7bd9f978
 ```
 
-The reason is reproducibility. A decompression failure should not secretly mean that the
-machine happened to load a different `oo2core_9.dll`.
-
 The Oodle block parser also requires exact compressed-payload consumption. Once the expected
 decompressed chunk size has been produced, any unexplained trailing bytes inside that SHCC
 chunk are rejected. This is evidence-backed: the supplied U44.0.1/U44.0.2 B.Cache set covers
@@ -458,32 +385,15 @@ chunk are rejected. This is evidence-backed: the supplied U44.0.1/U44.0.2 B.Cach
 exactly. A future build that adds framing after the final block should therefore fail clearly
 instead of being silently accepted as U44-compatible.
 
----
-
 # 8. Original-base Cache.Windows comparison
 
-Normal repair needs the original unupdated Steam base because target manifests alone describe
-the target state, not the delta from the base.
+Normal repair compares target manifests against the original unupdated Steam base.
 
-## 8.1 Why only H caches are needed
+## 8.1 H caches
 
-The repairer scans:
-
-```text
-H.*.toc
-H.*.cache
-```
-
-The H entry/CommonHeader is sufficient for the information normal repair needs:
-
-- target-comparable 16-byte hash;
-- optional same-path type hint.
-
-The standalone repairer does not reconstruct CDN objects from B/F cache payloads.
-
-An earlier reconstruction direction was intentionally removed because the update patch does
-not contain a target `Cache.Windows` tree from which a correct target CDN representation could
-be synthesized. Downloading the exact CDN object and verifying it is safer.
+`H.*.toc` and `H.*.cache` supply path, 16-byte hash and optional same-path type
+evidence. The repairer downloads exact verified CDN objects rather than synthesizing
+them from B/F cache payloads; a capture does not contain a full target cache tree.
 
 ## 8.2 TOC format accepted by the current code
 
@@ -614,22 +524,10 @@ Only the low 16 bits of the type field are currently used as the CDN/cache type 
 
 ### Hash comparison is more fundamental than type parsing
 
-A very important design decision is that a CommonHeader can still participate in base hash
-comparison even if the later metadata layout cannot be parsed far enough to recover the type.
-
-In other words:
-
-```text
-first 16 bytes readable -> hash evidence may still be valid
-later type metadata unreadable -> lose the optional type hint only
-```
-
-This prevents a type-parser limitation from incorrectly converting a clearly unchanged or
-changed asset into an unknown asset. U43 research also showed that some readable H-cache payloads
-are intentionally not standard CommonHeaders at all: service payloads and a large MissionDeck /
-DropTable-style `16*n+1` family still expose the leading hash but no normal CommonHeader type
-field. The production repairer therefore reports their type metadata as unavailable rather than
-loosening the CommonHeader grammar to accept unrelated layouts.
+A readable leading 16-byte hash remains useful even when type metadata cannot
+be parsed. U43 service and MissionDeck/DropTable-style `16*n+1` H payloads
+lack normal CommonHeader type fields; report those hints as unavailable rather
+than loosening the parser.
 
 The full U43 cache pass found **1,958** readable H payloads without normal CommonHeader type
 metadata:
@@ -642,13 +540,7 @@ other non-CommonHeader         5
 
 Of those, **1,934** had a base hash identical to the final-U43 target and therefore needed no
 target type for delta repair. The remaining **24** were changed, and all 24 had an exact target
-type independently visible in a captured final-U43 CDN/OpenWF object filename. Thus this fixture
-contained no changed repair candidate whose success depended on forcing one of these special H
-payloads through the CommonHeader type parser. This is useful evidence for keeping hash extraction
-and type extraction separate, and for preferring an explicit unavailable type hint over a
-permissive parser that could misclassify unrelated payload formats.
-
----
+type independently visible in a captured final-U43 CDN/OpenWF object filename. No changed candidate required parsing these opaque payloads as CommonHeaders.
 
 # 9. Base classification
 
@@ -672,8 +564,6 @@ order, reuse one stream and read repeated target paths once. Remember missing
 archives for this immutable-base scan. Return complete single-block decode
 buffers directly. Do not retain a separate per-target-hash classification cache.
 
----
-
 # 10. FontCache exception
 
 Real U44 runtime requests proved that base-identical `/Temp/FontCache/` assets
@@ -681,8 +571,6 @@ can still be required during preprocessing. Add every selected manifest FontCach
 asset not already classified changed/new. This works without an OpenWF log.
 `--patch-types-only` exercises this diagnostic path without base comparison;
 normal delta repair is preferred.
-
----
 
 # 11. Type-resolution order
 
@@ -707,8 +595,6 @@ Patch and current-EXE evidence are closer to the target than older base hints.
 For ordinary namespace group 0, try native EXE resolution before suffix rules.
 DX namespaces use platform-aware rules, not generic native registrations.
 
----
-
 # 12. Patch-local type learning
 
 Record namespace, logical path, type ID, expected hash and filesystem path from
@@ -722,8 +608,6 @@ Mappings are scoped to namespace groups. Prefer the longest matching unambiguous
 suffix; a generic ambiguous extension is not a permanent global mapping.
 Same-path group evidence also covers root-level service objects such as Languages.bin.
 
----
-
 # 13. Packages parent evidence
 
 Only the child → parent index is required; decoding all property payloads is
@@ -735,21 +619,9 @@ EXE registers `/Lotus/Types/Game/MissionRewardItemManifest`. Try canonical nativ
 paths first, then the terminal class name only if all matching EXE registrations
 agree on one type. This is semantic evidence, not fuzzy filename matching.
 
----
-
 # 14. Packages.bin v46 parser: verified U44 layout
 
-The current standalone parser intentionally supports only:
-
-```text
-Packages.bin version 46
-```
-
-because that is the directory-block layout validated against real U44 repair workflows.
-
-Earlier experimental fallback parsers were removed from the current source. Git history is the
-right place to preserve unvalidated ideas; production repair should contain formats that are
-known to work.
+Only the real-file-validated v46 directory-block layout is production-supported.
 
 ## 14.1 Fixed header checks
 
@@ -764,9 +636,6 @@ real-build validation. Metadata extraction reports seeded compression-buffer siz
 
 ## 14.2 Why the locator does not use fixed build offsets
 
-Real Packages.bin files are large and contain metadata/compressed regions before the entity
-table. Hard-coding a byte offset from one build would be fragile.
-
 The v46 locator now first attempts the seeded padding calculation introduced by
 [LotusLib commit 3bf5ee1](https://github.com/Puxtril/LotusLib/commit/3bf5ee1ffd02ac64b0c714a057fefe1422ed4089).
 It reads the u32 seed following flags, advances the unsigned 64-bit MMIX LCG
@@ -778,8 +647,6 @@ table before accepting a candidate. The normal seeded repair path collects paren
 while validating the table, avoiding a second traversal. The existing U44-validated structural
 locator remains the fallback if this calculation fails; real fixtures must
 confirm the new locator before that fallback is removed.
-
-The structural fallback anchors itself using structural invariants.
 
 ## 14.3 Zstandard dictionary anchor
 
@@ -878,8 +745,6 @@ fallback dry-parses a candidate before collecting the mapping. Both require exac
 entity counts and at most 4096 unexplained trailing bytes; this guards against
 false-positive table starts, not against changes in the total file size.
 
----
-
 # 15. Packages.bin selection, ambiguity and version gating
 
 Captured patches can accumulate stale objects. When the target root manifest lists
@@ -906,27 +771,12 @@ whether the target manifest hash matched.
 Missing or integrity-broken Packages evidence remains non-fatal; ambiguity,
 unsupported versions and unsupported layouts propagate through the normal run.
 
----
-
 # 16. Warframe.x64.exe extraction
 
-The repairer can derive type mappings from the matching `Warframe.x64.exe` without launching or
-modifying the game.
-
-Optional dependencies:
-
-```text
-pefile
-capstone
-```
-
-are listed in `requirements.txt`.
-
-If they are unavailable, or extraction fails, normal repair can still continue using
-patch-local evidence, Packages evidence, base type hints, and optionally OpenWF fallback.
-`extract_type_tables_from_exe()` is the subsystem boundary: expected extractor failures already
-use `RepairError`, while unexpected parser/emulator exceptions are normalized into `RepairError`
-there so a changed future executable cannot crash the entire repair with a raw traceback.
+Extract mappings from the matching `Warframe.x64.exe` without executing or
+modifying it, using optional `pefile` and `capstone` dependencies.
+`extract_type_tables_from_exe()` normalizes failures to `RepairError`;
+repair falls back to local objects, Packages, base hints and OpenWF evidence.
 
 ## 16.1 Why the EXE is better than an embedded table
 
@@ -1036,8 +886,6 @@ script SHA-256 and Capstone/pefile versions. Failed analysis is not cached.
 Without this option, no persistent cache I/O or additional executable hashing
 occurs.
 
----
-
 # 17. OpenWF trace-log handling
 
 Optional `--openwf-log` supplies exact hashed 404 requests. Stream the log
@@ -1051,8 +899,6 @@ go through direct recovery. Section filters apply to known manifest objects.
 Index only manifest paths actually requested in the log, not the entire
 manifest set.
 
----
-
 # 18. Section filtering and stripped assets
 
 Filter manifest sections before base comparison. Excluded assets do not count as
@@ -1061,8 +907,6 @@ captured manifest metadata into temporary staging, recovers missing manifests th
 then exports changed/new stripped assets into a separate new OpenWF/Content tree.
 Use verified source objects when available; otherwise download. Never modify the
 source patch in this mode.
-
----
 
 # 19. Download planning and execution
 
@@ -1079,13 +923,15 @@ source patch in this mode.
   and failed body verification within the same budget. Never trust 200 alone.
 - Reuse one thread-local easy handle per worker; resetting it preserves libcurl
   connection/DNS/session caches. Reset after each transfer to release callback
-  references to response buffers. Default 2 workers (observed aggressive PC updater
-  pool); `-w 1` sequential, up to 1024. At most 2× active worker count pending futures.
+  references to response buffers. At most 2× active worker count pending download futures.
   Independent workers may each hold one response plus decode buffers. A thread-start
   failure cancels queued/running work and reports the need for a lower worker count.
-- Oodle DLL initialization is synchronized; decompression serialized by default.
-  Experimental `--parallel-oodle` permits independent calls from existing workers,
-  not extra pools. Base disk reads stay ordered.
+- `-w` limits workers across B.Cache parsing, base TOC parsing/decompression, EXE
+  analysis (two independent branches), read-only preflight and downloads. Default
+  logical CPU count (1–1024); `-w 1` is sequential. Base archive reads stay ordered;
+  decode work is bounded by batches. Single-table Packages parsing and stripped
+  preflight writes remain sequential. Oodle initialization is synchronized; independent
+  calls run concurrently with multiple workers unless `--serial-oodle` is specified.
 - Aggregate progress tracks committed and active bytes, wire speed, ETA and file
   count. Active bytes are cumulative wire bytes minus settled-attempt bytes.
   Commit only after a successful atomic save; roll back provisional bytes
@@ -1098,8 +944,6 @@ source patch in this mode.
   active workers. Libcurl header/body/transfer callbacks, retry sleeps, disk
   waits and write loops check cancellation. Native calls or OS syscalls may
   finish first. CLI exit status 130.
-
----
 
 # 20. Atomic writes and disk space
 
@@ -1114,8 +958,6 @@ Research exports use exclusive creation, check known-size writes, clean up faile
 partial outputs and preserve successful exports. Reserve room for the report.
 Loose non-parsed metadata is copied and SHA-256 hashed in 1 MiB chunks.
 
----
-
 # 21. Windows paths
 
 Use absolute extended-length drive/UNC paths (\\?\ and \\?\UNC\) at repair
@@ -1124,28 +966,20 @@ component and ≤32760 total. Reject raw CDN names with empty, . or .. segments,
 backslashes or colons before joining to avoid root/ADS reinterpretation. Do not
 rename asset filenames to accommodate legacy MAX_PATH.
 
----
-
 # 22. Console behavior
 
 Throttle transient cyan progress rendering and clear the row before permanent
 messages. Preserve deterministic result order, suppress nested worker progress,
 honor NO_COLOR and redirected output, and disable Windows QuickEdit during long work.
 
----
-
 # 23. CLI and base identity
 
-See README and `--help` for current arguments. Standard argparse; no long-option
-abbreviation, normal mutually exclusive mode groups, and identical mode validation
-in direct `run()` calls. Validate original base and explicitly supplied trace
-before modifying patch metadata. Stripped export requires a new output directory.
+Validate the original base and supplied trace before patch changes. CLI and
+`run()` enforce the same mode restrictions; options do not allow abbreviations.
 
 The H.TOC fingerprint is SHA-256 over sorted H TOC names, lengths and bytes with
 a versioned preamble. It identifies TOC metadata, not backing cache payloads or
 Steam depot authenticity. Do not persist CommonHeader results using it alone.
-
----
 
 # 24. Known U44 validation results
 
@@ -1221,8 +1055,6 @@ A later no-log FontCache coverage run processed:
 
 The exact counts are historical validation evidence, not future invariants.
 
----
-
 # 25. Compatibility boundaries
 
 Only validated formats are supported. A historical exact CDN object may no longer
@@ -1230,8 +1062,6 @@ be served; a 404 differs from parser or type-resolution failure. Preserve origin
 objects even when metadata survives. Do not broaden version gates, merge stale
 manifests, choose ambiguous objects by mtime, infer namespace from a filename or
 replace matching-build EXE evidence with hard-coded mappings.
-
----
 
 # 26. U45 / future-build validation
 
@@ -1270,8 +1100,6 @@ are not synthesized from TOCs: installed language/DX coverage does not prove
 original stripped inventories, CDN sizes or exact manifest serialization.
 `index.txt` is server-side update metadata and is not searched in installed caches.
 
----
-
 # 27. NCT / NPT integration
 
 NCT v2 is intended to integrate repair for incomplete captures. The standalone
@@ -1280,18 +1108,9 @@ file-level installation diffs, not CDN-object completeness; do not mix their
 base semantics. Launcherless capture must establish target identity and manifest
 coverage before downloading missing assets.
 
----
-
 # 28. Research provenance for the integrated EXE type extractor
 
-The one-file `_WarframeTypeExtractor` did not originate as a fresh speculative implementation in
-this repair script. It was adapted from two project research-reference scripts retained during
-development:
-
-```text
-find_types.py
-wfemu.py
-```
+The integrated extractor adapts the research scripts `find_types.py` and `wfemu.py`.
 
 The recovered reference copies used for this maintenance audit have these SHA-256 values:
 
@@ -1305,9 +1124,6 @@ resolves platform-dependent type functions, and reconstructs native registered t
 `wfemu.py` contains the small x86-64 evaluator and PE-image helpers used by that research path.
 The repairer integrates the required behavior so those files are **not runtime dependencies**.
 
-This provenance matters for future maintenance. If a newer `Warframe.x64.exe` breaks extraction,
-compare the integrated code against the reference algorithm and the new executable pattern before
-adding emulator instructions or heuristics. A raw extractor failure should remain optional/fallback
-behavior unless real evidence establishes the new pattern. Do not replace target-build extraction
-with a hard-coded U44 type table merely because that would be simpler.
+For new EXE patterns, compare the reference algorithms against real samples before
+adding evaluator instructions or heuristics; retain optional fallback behavior.
 

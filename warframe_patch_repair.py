@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import bisect
+import copy
 import ctypes
 import errno
 import hashlib
@@ -26,6 +27,7 @@ from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecut
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Iterable
 
@@ -63,9 +65,13 @@ SUPPORTED_MANIFEST_VERSION = 14
 MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
 DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
-DEFAULT_DOWNLOAD_WORKERS = 2
 DEFAULT_TYPE_CACHE = Path(__file__).resolve().parent / "TypeCache"
 MAX_DOWNLOAD_WORKERS = 1024
+
+def _default_worker_count() -> int:
+    return min(MAX_DOWNLOAD_WORKERS, os.cpu_count() or 1)
+
+DEFAULT_DOWNLOAD_WORKERS = _default_worker_count()
 VERIFY_PROGRESS_MIN_BYTES = 16 * 1024 * 1024
 DISK_LOW_WARNING_BYTES = 1 * 1024 * 1024 * 1024
 DISK_SAFETY_HEADROOM_BYTES = 64 * 1024 * 1024
@@ -428,7 +434,8 @@ class TransientLine:
         self.show_after = show_after
         self.started = time.monotonic()
         self.last_render = 0.0
-        self.interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self.interactive = (not getattr(_WORKER_CONTEXT, "quiet_progress", False)
+                            and bool(getattr(sys.stdout, "isatty", lambda: False)()))
         self._visible = False
         self._previous_width = 0
 
@@ -885,7 +892,50 @@ class RepairError(RuntimeError):
 
 def _validate_download_workers(workers: int) -> None:
     if type(workers) is not int or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
-        raise RepairError(f"Download workers must be between 1 and {MAX_DOWNLOAD_WORKERS} (integer).")
+        raise RepairError(f"Workers must be between 1 and {MAX_DOWNLOAD_WORKERS} (integer).")
+
+def _ordered_worker_map(function, items, workers: int):
+    if workers <= 1:
+        for item in items:
+            yield function(item)
+        return
+
+    def work(item):
+        _WORKER_CONTEXT.quiet_progress = True
+        try:
+            return function(item)
+        finally:
+            del _WORKER_CONTEXT.quiet_progress
+
+    items = iter(items)
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="WFPR-Work") as executor:
+        def submit(item):
+            try:
+                return executor.submit(work, item)
+            except RuntimeError as exc:
+                raise RepairError(f"Could not schedule repair with {workers} workers: {exc}. "
+                                  "Try a lower -w/--workers value.") from exc
+
+        try:
+            for _ in range(workers):
+                try:
+                    item = next(items)
+                except StopIteration:
+                    break
+                pending.append(submit(item))
+            while pending:
+                result = pending.popleft().result()
+                try:
+                    item = next(items)
+                except StopIteration:
+                    pass
+                else:
+                    pending.append(submit(item))
+                yield result
+        finally:
+            for future in pending:
+                future.cancel()
 
 class InsufficientDiskSpaceError(RepairError):
     pass
@@ -1473,13 +1523,20 @@ class _WarframeTypeExtractor:
 
         return output
 
-    def extract(self) -> ExeTypeTables:
-        return ExeTypeTables(
-            extension_rows=self.extension_rows(),
-            native_types=self.native_types(),
+    def extract(self, workers: int = 1) -> ExeTypeTables:
+        if workers <= 1:
+            return ExeTypeTables(self.extension_rows(), self.native_types())
+        native = copy.copy(self)
+        native.md = self.capstone.Cs(self.capstone.CS_ARCH_X86, self.capstone.CS_MODE_64)
+        native.md.detail = True
+        native._getter_results = {}
+        native._factory_vtables = {}
+        rows, native_types = _ordered_worker_map(
+            lambda operation: operation(), (self.extension_rows, native.native_types), 2
         )
+        return ExeTypeTables(rows, native_types)
 
-def extract_type_tables_from_exe(exe_path: Path) -> ExeTypeTables:
+def extract_type_tables_from_exe(exe_path: Path, *, workers: int = 1) -> ExeTypeTables:
     """Extract type tables without letting optional EXE analysis abort repair.
 
     The evaluator follows reverse-engineered machine-code patterns that can change
@@ -1489,7 +1546,7 @@ def extract_type_tables_from_exe(exe_path: Path) -> ExeTypeTables:
     """
     try:
         extractor = _WarframeTypeExtractor(exe_path)
-        return extractor.extract()
+        return extractor.extract(workers) if workers > 1 else extractor.extract()
     except RepairError:
         raise
     except Exception as exc:
@@ -1550,19 +1607,23 @@ def _read_type_cache(path: Path, key: str) -> ExeTypeTables:
     )
     return ExeTypeTables(extension_rows, native)
 
-def cached_exe_type_tables(exe_path: Path, cache_dir: Path) -> tuple[ExeTypeTables, bool]:
+def cached_exe_type_tables(exe_path: Path, cache_dir: Path, *, workers: int = 1) -> tuple[ExeTypeTables, bool]:
     """Reuse complete PE analysis across runs only for the same content and parser."""
+    def extract():
+        return (extract_type_tables_from_exe(exe_path, workers=workers) if workers > 1
+                else extract_type_tables_from_exe(exe_path))
+
     try:
         key = _type_cache_key(exe_path)
     except OSError:
-        return extract_type_tables_from_exe(exe_path), False
+        return extract(), False
     cache_dir = _io_path(cache_dir)
     path = cache_dir / (key + ".json")
     try:
         return _read_type_cache(path, key), True
     except (OSError, ValueError, RecursionError):
         pass
-    tables = extract_type_tables_from_exe(exe_path)
+    tables = extract()
     # A running update must not populate a cache under an obsolete executable
     # hash. The extra content read happens only on an explicit cache miss.
     try:
@@ -1945,6 +2006,7 @@ def build_type_resolver(
     *,
     patch_types_only: bool = False,
     type_cache: Path | None = None,
+    workers: int = 1,
 ) -> TypeResolver:
     current_tables: ExeTypeTables | None = None
 
@@ -1953,9 +2015,9 @@ def build_type_resolver(
         try:
             print(f"[Types] Loading current-build cache type mappings for: {_display_path(exe_path)}")
             if type_cache is None:
-                current_tables = extract_type_tables_from_exe(exe_path)
+                current_tables = extract_type_tables_from_exe(exe_path, workers=workers)
             else:
-                current_tables, hit = cached_exe_type_tables(exe_path, type_cache)
+                current_tables, hit = cached_exe_type_tables(exe_path, type_cache, workers=workers)
                 if hit:
                     print("[Types] Reused matching executable type tables from cache.")
             print(
@@ -2140,8 +2202,8 @@ class Oodle:
         return destination.raw, result
 
     def decompress(self, compressed: bytes | bytearray, expected_size: int) -> bytes:
-        # Independent native calls can overlap in opt-in mode. Keep the
-        # compatibility default serialized until real Windows testing.
+        # Independent native calls can overlap in multicore repair mode.
+        # Direct/compatibility callers can retain serialized decoding.
         if self._parallel:
             raw, result = self._decompress_call(compressed, expected_size)
         else:
@@ -3738,6 +3800,8 @@ class BaseHeaderCache:
         cache_dir: Path,
         target_keys: set[tuple[str, str]],
         oodle: Oodle,
+        *,
+        workers: int = 1,
     ):
         self.cache_dir = cache_dir
         self.oodle = oodle
@@ -3751,9 +3815,9 @@ class BaseHeaderCache:
         self._missing_archives: dict[Path, str] = {}
 
         if target_keys:
-            self._scan(target_keys)
+            self._scan(target_keys, workers)
 
-    def _scan(self, target_keys: set[tuple[str, str]]) -> None:
+    def _scan(self, target_keys: set[tuple[str, str]], workers: int = 1) -> None:
         toc_files = _base_h_toc_files(self.cache_dir)
         if not toc_files:
             raise RepairError(
@@ -3761,6 +3825,9 @@ class BaseHeaderCache:
             )
 
         target_namespaces = {namespace for namespace, _logical_path in target_keys}
+        if workers > 1:
+            self._scan_parallel(toc_files, target_namespaces, target_keys, workers)
+            return
         progress = ActivityProgress("Scanning base")
         scanned_entries = 0
         matched_entries = 0
@@ -3796,6 +3863,55 @@ class BaseHeaderCache:
         finally:
             progress.finish()
 
+    def _scan_parallel(self, toc_files, target_namespaces, target_keys, workers):
+        def read_tocs():
+            for path in toc_files:
+                namespace = _cache_namespace_from_package(path.name[2:-4])
+                if namespace not in target_namespaces:
+                    continue
+                try:
+                    data = path.read_bytes()
+                except OSError as exc:
+                    yield path, namespace, None, f"Could not read {path}: {exc}"
+                else:
+                    yield path, namespace, data, None
+
+        def parse(item):
+            path, namespace, data, error = item
+            matches = []
+            scanned = 0
+            if data is not None:
+                try:
+                    for entry in _iter_toc_entries(path, data):
+                        scanned += 1
+                        if (namespace, entry.logical_path) in target_keys:
+                            matches.append(entry)
+                except RepairError as exc:
+                    error = str(exc)
+            return path, namespace, scanned, matches, error
+
+        results = _ordered_worker_map(parse, read_tocs(), min(workers, len(toc_files)))
+        progress = ActivityProgress("Scanning base")
+        scanned_entries = matched_entries = 0
+        try:
+            for path, namespace, scanned, matches, error in results:
+                for entry in matches:
+                    key = (namespace, entry.logical_path)
+                    previous = self.entries.setdefault(key, entry)
+                    if previous is not entry:
+                        if isinstance(previous, list):
+                            previous.append(entry)
+                        else:
+                            self.entries[key] = [previous, entry]
+                if error is not None:
+                    self.scan_errors[namespace].append(error)
+                scanned_entries += scanned
+                matched_entries += len(matches)
+                progress.update(scanned_entries, extra=f"{matched_entries} matches", detail=path.name)
+        finally:
+            results.close()
+            progress.finish()
+
     def read_order(self, asset: ManifestAsset) -> tuple[str, int, str, str]:
         entries = self.entries.get((asset.namespace, asset.logical_path))
         if entries is not None:
@@ -3809,7 +3925,7 @@ class BaseHeaderCache:
         self._stream = None
         self._stream_path = None
 
-    def _read_header(self, entry: CacheEntry) -> bytes:
+    def _read_raw_header(self, entry: CacheEntry) -> bytes:
         try:
             if self._stream_path != entry.cache_path:
                 self.close()
@@ -3826,7 +3942,78 @@ class BaseHeaderCache:
         except OSError as exc:
             self.close()
             raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
-        return _decode_cache_entry(entry, raw, self.oodle)
+        return raw
+
+    def _read_header(self, entry: CacheEntry) -> bytes:
+        return _decode_cache_entry(entry, self._read_raw_header(entry), self.oodle)
+
+    def read_header_data(self, namespace: str, logical_path: str):
+        entries = self.entries.get((namespace, logical_path))
+        data = []
+        incomplete = False
+        if entries is not None:
+            for entry in entries if isinstance(entries, list) else (entries,):
+                reason = self._missing_archives.get(entry.cache_path)
+                if reason is None:
+                    try:
+                        data.append((entry, self._read_raw_header(entry)))
+                        continue
+                    except RepairError as exc:
+                        reason = _single_line_console_text(exc)
+                self.read_errors[(entry.cache_path.name, reason)] += 1
+                incomplete = True
+        return data, incomplete
+
+    def parallel_metadata(self, ordered_assets, workers: int):
+        # Keep a single ordered reader; only decompression and metadata parsing
+        # are pipelined. Bound pending batches by both group count and byte size.
+        def batches():
+            batch = []
+            size = 0
+            for key, group in groupby(ordered_assets, key=lambda a: (a.namespace, a.logical_path)):
+                data, incomplete = self.read_header_data(*key)
+                weight = sum(len(raw) + max(0, entry.length) for entry, raw in data)
+                if batch and (len(batch) >= 128 or size + weight > 2 * 1024 * 1024):
+                    yield batch
+                    batch = []
+                    size = 0
+                batch.append((list(group), data, incomplete or self.namespace_has_scan_errors(key[0])))
+                size += weight
+            if batch:
+                yield batch
+
+        def decode(batch):
+            result = []
+            errors = Counter()
+            type_errors = Counter()
+            for group, data, incomplete in batch:
+                metadata = []
+                for entry, raw in data:
+                    try:
+                        header = _decode_cache_entry(entry, raw, self.oodle)
+                        if len(header) < 16:
+                            raise RepairError("CommonHeader is too short to contain the manifest hash.")
+                    except RepairError as exc:
+                        errors[(entry.cache_path.name, _single_line_console_text(exc))] += 1
+                        incomplete = True
+                        continue
+                    type_id = None
+                    try:
+                        _, type_id = parse_common_header(header)
+                    except RepairError as exc:
+                        type_errors[(entry.cache_path.name, _single_line_console_text(exc))] += 1
+                    metadata.append((header[:16], type_id, entry))
+                result.append((group, metadata, incomplete))
+            return result, errors, type_errors
+
+        results = _ordered_worker_map(decode, batches(), workers)
+        try:
+            for result, errors, type_errors in results:
+                self.read_errors.update(errors)
+                self.type_hint_errors.update(type_errors)
+                yield from result
+        finally:
+            results.close()
 
     def common_header_metadata(
         self,
@@ -5129,104 +5316,92 @@ def _read_manifest_header(path: Path, expected_hash: str, oodle: Oodle) -> bytes
         )
     return header
 
+def _parse_manifest_file(manifest, oodle: Oodle):
+    manifest_path, match = manifest
+    suffix = match.group("suffix") or ""
+    kind = match.group("kind")
+    namespace = "0" + suffix if kind == "Windows" else "9" if kind == "Dx11" else "A"
+    try:
+        header = _read_manifest_header(manifest_path, match.group("hash"), oodle)
+    except (OSError, RepairError) as exc:
+        return None, None, None, exc, True
+
+    assets = []
+    section_counts = Counter()
+    progress = ActivityProgress("Parsing manifest")
+    try:
+        version = _manifest_header_version(header)
+        for section, asset_path, digest, info in parse_manifest_header(header):
+            section_counts[section] += 1
+            assets.append(ManifestAsset(namespace, section, asset_path, digest, info))
+            count = len(assets)
+            if count == 1 or count % 512 == 0:
+                progress.update(count, extra=section, detail=manifest_path.name)
+    except UnsupportedManifestVersionError:
+        raise
+    except RepairError as exc:
+        return None, None, None, exc, False
+    finally:
+        progress.finish()
+    return assets, version, section_counts, None, False
+
 def collect_manifest_assets(
     manifests: list[tuple[Path, re.Match[str]]],
     oodle: Oodle,
     *,
     recover_invalid: bool = False,
+    workers: int = 1,
 ) -> tuple[list[ManifestAsset], int]:
     assets: list[ManifestAsset] = []
     failures = 0
 
-    for manifest_path, match in manifests:
-        suffix = match.group("suffix") or ""
-        kind = match.group("kind")
-        if kind == "Windows":
-            namespace = "0" + suffix
-        elif kind == "Dx11":
-            namespace = "9"
-        else:
-            namespace = "A"
-        expected_manifest_hash = match.group("hash")
+    active = min(workers, len(manifests))
+    def parse_one(manifest):
+        return _parse_manifest_file(manifest, oodle)
 
-        print(f"[Manifest] {manifest_path.name}")
-
-        try:
-            header = _read_manifest_header(manifest_path, expected_manifest_hash, oodle)
-        except (OSError, RepairError) as exc:
-            if not recover_invalid:
-                print_error(f"Could not read/parse manifest: {exc}")
-                failures += 1
-                continue
-            # H.Cache proved the target family/hash. Recover the exact object,
-            # not a newer manifest or a guessed filename. Layout/version
-            # failures below are intentionally not retried as corruption.
-            print_warning(f"Invalid captured manifest; recovering exact object: {exc}",
-                          prefix="[Manifest]")
-            status, detail, _ = repair_object(
-                content_root=manifest_path.parent.parent,
-                name=f"0/{manifest_path.name}",
-                expected_hash=expected_manifest_hash,
-                oodle=oodle,
-                label="Manifest",
-                invalid_exact=(manifest_path, _single_line_console_text(exc)) if isinstance(exc, RepairError) else None,
-            )
-            if status not in {"present", "downloaded", "repaired"}:
-                print_error(f"Could not recover manifest: {detail or status}")
-                failures += 1
-                continue
-            try:
-                header = _read_manifest_header(manifest_path, expected_manifest_hash, oodle)
-            except (OSError, RepairError) as recovered_error:
-                print_error(f"Recovered manifest remains unreadable: {recovered_error}")
-                failures += 1
-                continue
-
-        section_counts: Counter[str] = Counter()
-        first_asset = len(assets)
-        progress = ActivityProgress("Parsing manifest")
-        try:
-            manifest_version = _manifest_header_version(header)
-            for section, asset_path, manifest_hash, info in parse_manifest_header(header):
-                section_counts[section] += 1
-                assets.append(
-                    ManifestAsset(
-                        namespace=namespace,
-                        section=section,
-                        logical_path=asset_path,
-                        manifest_hash=manifest_hash,
-                        info=info,
-                    )
+    # Report in capture order. Recovery writes are performed by the coordinator
+    # only after the worker has finished reading that specific manifest.
+    results = _ordered_worker_map(parse_one, manifests, active)
+    try:
+        for manifest in manifests:
+            manifest_path, match = manifest
+            print(f"[Manifest] {manifest_path.name}")
+            rows, version, section_counts, error, read_failed = next(results)
+            if error is not None and read_failed and recover_invalid:
+                print_warning(f"Invalid captured manifest; recovering exact object: {error}",
+                              prefix="[Manifest]")
+                status, detail, _ = repair_object(
+                    content_root=manifest_path.parent.parent,
+                    name=f"0/{manifest_path.name}",
+                    expected_hash=match.group("hash"),
+                    oodle=oodle,
+                    label="Manifest",
+                    invalid_exact=(manifest_path, _single_line_console_text(error)) if isinstance(error, RepairError) else None,
                 )
-                count = len(assets) - first_asset
-                if count == 1 or count % 512 == 0:
-                    progress.update(
-                        count,
-                        extra=section,
-                        detail=manifest_path.name,
-                    )
-        except UnsupportedManifestVersionError:
-            # A new manifest version is a compatibility boundary, not a damaged
-            # individual manifest that can be counted and ignored.
-            progress.finish()
-            raise
-        except RepairError as exc:
-            del assets[first_asset:]
-            progress.finish()
-            print_error(f"Could not parse cache manifest: {exc}")
-            failures += 1
-            continue
-        finally:
-            progress.finish()
-            del header
-
-        print(
-            f"[Manifest] v{manifest_version} | Sections: "
-            + " | ".join(
-                f"{section}: {section_counts.get(section, 0)}"
-                for section in MANIFEST_SECTION_NAMES
+                if status not in {"present", "downloaded", "repaired"}:
+                    print_error(f"Could not recover manifest: {detail or status}")
+                    failures += 1
+                    continue
+                rows, version, section_counts, error, read_failed = parse_one(manifest)
+                if error is not None and read_failed:
+                    print_error(f"Recovered manifest remains unreadable: {error}")
+                    failures += 1
+                    continue
+            if error is not None:
+                operation = "read/parse manifest" if read_failed else "parse cache manifest"
+                print_error(f"Could not {operation}: {error}")
+                failures += 1
+                continue
+            assets.extend(rows)
+            print(
+                f"[Manifest] v{version} | Sections: "
+                + " | ".join(
+                    f"{section}: {section_counts.get(section, 0)}"
+                    for section in MANIFEST_SECTION_NAMES
+                )
             )
-        )
+    finally:
+        results.close()
     return assets, failures
 
 def _dedupe_manifest_assets(assets: list[ManifestAsset]) -> tuple[list[ManifestAsset], int]:
@@ -5300,26 +5475,28 @@ def _resolve_manifest_asset_type_with_fallbacks(
 def classify_manifest_against_base(
     assets: list[ManifestAsset],
     base_cache: BaseHeaderCache,
+    *,
+    workers: int = 1,
 ) -> tuple[list[ManifestAsset], int, int, dict[tuple[str, str], int]]:
     changed: list[ManifestAsset] = []
     unchanged = 0
     unknown = 0
     base_type_hints: dict[tuple[str, str], int] = {}
     ambiguous_hints: set[tuple[str, str]] = set()
-    previous_key = None
-    metadata = []
-    incomplete = False
+    ordered = sorted(assets, key=base_cache.read_order)
 
+    def sequential_metadata():
+        for key, group in groupby(ordered, key=lambda a: (a.namespace, a.logical_path)):
+            metadata, had_read_error = base_cache.common_header_metadata(*key)
+            yield group, metadata, had_read_error or base_cache.namespace_has_scan_errors(key[0])
+
+    groups = (base_cache.parallel_metadata(ordered, min(workers, len(assets)))
+              if workers > 1 and len(assets) > 1 else sequential_metadata())
     progress = ActivityProgress("Comparing base", len(assets))
     try:
-        # Group target paths by archive and physical offset, not CDN manifest
-        # order. Consecutive hashes for one path share the same base read.
-        for index, asset in enumerate(sorted(assets, key=base_cache.read_order), 1):
+        items = ((asset, metadata, incomplete) for group, metadata, incomplete in groups for asset in group)
+        for index, (asset, metadata, incomplete) in enumerate(items, 1):
             key = (asset.namespace, asset.logical_path)
-            if key != previous_key:
-                metadata, had_read_error = base_cache.common_header_metadata(*key)
-                incomplete = had_read_error or base_cache.namespace_has_scan_errors(asset.namespace)
-                previous_key = key
             exact = [item for item in metadata if item[0] == asset.manifest_hash]
 
             if exact:
@@ -5354,6 +5531,7 @@ def classify_manifest_against_base(
                     ),
                 )
     finally:
+        groups.close()
         base_cache.close()
         progress.finish()
 
@@ -5569,27 +5747,30 @@ def plan_manifest_downloads(
         ManifestAssetKey,
         ManifestRepairResult,
     ] | None = None,
+    workers: int = 1,
 ) -> tuple[list[ManifestAsset], int]:
     planned: list[ManifestAsset] = []
     total_bytes = 0
+    def preflight(asset):
+        return _manifest_asset_download_preflight(
+            asset,
+            content_root=content_root,
+            source_content_root=source_content_root if cached_results is not None else None,
+            oodle=oodle,
+            resolver=resolver,
+            base_type_hint=base_type_hints.get((asset.namespace, asset.logical_path)),
+            base_group_type_hint=base_group_type_hints.get((_namespace_group(asset.namespace), asset.logical_path)),
+            openwf_type_hint=openwf_hints.get(asset.key),
+        )
+
+    # A separate stripped export can copy verified buffers during planning.
+    # Keep those writes and disk-full waits ordered; normal verification is read-only.
+    active = min(workers, len(assets)) if source_content_root in (None, content_root) else 1
+    results = _ordered_worker_map(preflight, assets, active)
     progress = ActivityProgress("Planning downloads", len(assets))
     try:
-        for index, asset in enumerate(assets, 1):
+        for index, (asset, (needs_download, cached_result)) in enumerate(zip(assets, results), 1):
             asset_key = asset.key
-            needs_download, cached_result = _manifest_asset_download_preflight(
-                asset,
-                content_root=content_root,
-                source_content_root=source_content_root if cached_results is not None else None,
-                oodle=oodle,
-                resolver=resolver,
-                base_type_hint=base_type_hints.get(
-                    (asset.namespace, asset.logical_path)
-                ),
-                base_group_type_hint=base_group_type_hints.get(
-                    (_namespace_group(asset.namespace), asset.logical_path)
-                ),
-                openwf_type_hint=openwf_hints.get(asset_key),
-            )
             if cached_result is not None and cached_results is not None:
                 cached_results[asset_key] = cached_result
             if needs_download:
@@ -5601,6 +5782,7 @@ def plan_manifest_downloads(
                     extra=f"CDN {len(planned)} | {_format_bytes(total_bytes)}",
                 )
     finally:
+        results.close()
         progress.finish()
     return planned, total_bytes
 
@@ -5727,7 +5909,7 @@ def repair_planned_manifest_downloads(
             except RuntimeError as exc:
                 raise RepairError(
                     f"Could not schedule downloads with {workers} workers: {exc}. "
-                    "Try a lower -w/--download-workers value."
+                    "Try a lower -w/--workers value."
                 ) from exc
             futures[future] = index
 
@@ -5956,7 +6138,7 @@ def run(
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     expected_base_fingerprint: str | None = None,
     type_cache: Path | None = DEFAULT_TYPE_CACHE,
-    parallel_oodle: bool = False,
+    parallel_oodle: bool | None = None,
 ) -> int:
     if expected_base_fingerprint is not None:
         if patch_types_only or base_root is None:
@@ -6027,10 +6209,11 @@ def run(
             pass
     content_root = resolve_content_root(target_root)
     manifests = manifest_files(content_root)
-    oodle = Oodle(parallel=True) if parallel_oodle else Oodle()
+    oodle = Oodle(parallel=True) if download_workers > 1 and parallel_oodle is not False else Oodle()
 
     print(f"Warframe/update-patch root: {_display_path(target_root)}")
     print(f"OpenWF Content: {_display_path(content_root)}")
+    print(f"[Info] Workers: {download_workers}")
 
     manifest_staging: tempfile.TemporaryDirectory[str] | None = None
     manifest_evidence_root = content_root
@@ -6050,7 +6233,7 @@ def run(
         print(f"Manifests: {len(manifests)}")
         print()
         manifest_assets_raw, manifest_failures = collect_manifest_assets(
-            manifests, oodle, recover_invalid=manifest_coverage.verified
+            manifests, oodle, recover_invalid=manifest_coverage.verified, workers=download_workers
         )
     finally:
         if manifest_staging is not None:
@@ -6127,6 +6310,7 @@ def run(
         observations,
         patch_types_only=patch_types_only,
         type_cache=type_cache,
+        workers=download_workers,
     )
     del observations
 
@@ -6154,6 +6338,7 @@ def run(
             base_cache_dir,
             all_manifest_keys,
             oodle,
+            workers=download_workers,
         )
         _print_installed_cache_summary(
             "Base Cache.Windows",
@@ -6167,7 +6352,7 @@ def run(
             unchanged_base,
             unknown_base,
             base_type_hints,
-        ) = classify_manifest_against_base(manifest_assets, base_cache)
+        ) = classify_manifest_against_base(manifest_assets, base_cache, workers=download_workers)
         changed_new_candidates = len(repair_assets)
         fontcache_assets = [
             asset
@@ -6267,6 +6452,7 @@ def run(
         base_group_type_hints=base_group_type_hints,
         openwf_hints=openwf_hints,
         cached_results=preflight_results,
+        workers=download_workers,
     )
     planned_download_files = len(planned_download_assets)
     active_download_workers = min(download_workers, planned_download_files)
@@ -6650,10 +6836,19 @@ def _main() -> int:
             "base (printed in a normal run); mismatch stops repair before patch writes"
         ),
     )
-    parser.add_argument(
+    oodle_options = parser.add_mutually_exclusive_group()
+    oodle_options.add_argument(
         "--parallel-oodle",
         action="store_true",
-        help="allow independent CDN workers to decompress concurrently (experimental)",
+        default=None,
+        help="allow concurrent Oodle decoding when using multiple workers (default)",
+    )
+    oodle_options.add_argument(
+        "--serial-oodle",
+        "--no-parallel-oodle",
+        dest="parallel_oodle",
+        action="store_false",
+        help="serialize Oodle calls for compatibility",
     )
     cache_options = parser.add_mutually_exclusive_group()
     cache_options.add_argument(
@@ -6669,15 +6864,16 @@ def _main() -> int:
     )
     parser.add_argument(
         "-w",
+        "--workers",
         "--download-workers",
         "--download-threads",
+        dest="download_workers",
         type=int,
         default=None,
         metavar="N",
         help=(
-            "parallel manifest CDN asset downloads "
-            f"(1-{MAX_DOWNLOAD_WORKERS}; default: {DEFAULT_DOWNLOAD_WORKERS}; "
-            "1 disables parallel downloading)"
+            "worker limit for repair "
+            f"(1-{MAX_DOWNLOAD_WORKERS}; default: {_default_worker_count()} logical CPU workers; 1 is sequential)"
         ),
     )
 
@@ -6694,7 +6890,7 @@ def _main() -> int:
                 args.base is not None or args.patch_types_only or args.openwf_log is not None
                 or args.no_stripped or args.only_stripped or args.stripped_output is not None
                 or args.base_fingerprint is not None or args.type_cache is not None or args.no_type_cache
-                or args.parallel_oodle or args.download_workers is not None
+                or args.parallel_oodle is not None or args.download_workers is not None
             ):
                 parser.error("metadata extraction cannot be combined with repair arguments")
             with windows_quick_edit_disabled():
@@ -6703,7 +6899,7 @@ def _main() -> int:
                 return dump_packages_from_cache(Path(args.root), args.extract_packages)
 
         if args.download_workers is None:
-            args.download_workers = DEFAULT_DOWNLOAD_WORKERS
+            args.download_workers = _default_worker_count()
         if args.patch_types_only and args.base is not None:
             parser.error("base path cannot be combined with --patch-types-only")
         if args.patch_types_only and (args.no_stripped or args.only_stripped):
