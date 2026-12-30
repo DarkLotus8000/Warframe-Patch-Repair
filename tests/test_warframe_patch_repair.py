@@ -525,7 +525,7 @@ class ResearchMetadataTests(unittest.TestCase):
         framed = (0x80000000 | (len(block) << 2)).to_bytes(4, "big")
         framed += ((len(header) << 5) | 1).to_bytes(4, "big") + block
         body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, len(header), len(framed))
-        body += framed + b"\x52"
+        body += framed + bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00") + b"\x52"
         compressed = body + struct.pack("<I", repair.crc32c(body))
 
         class FakeOodle:
@@ -1133,8 +1133,9 @@ class ManifestHeaderTests(unittest.TestCase):
                 manifests.append((path, repair.MANIFEST_RE.fullmatch(path.name)))
             with patch.object(repair, "_read_manifest_header",
                               side_effect=[header, header + b"\x00", header]), \
-                    redirect_stdout(io.StringIO()):
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                 assets, failures = repair.collect_manifest_assets(manifests, object())
+            self.assertIn("Unexpected 1 trailing byte", errors.getvalue())
             self.assertEqual(failures, 1)
             self.assertEqual([asset.namespace for asset in assets], ["0", "0_en"])
             self.assertEqual([asset.logical_path for asset in assets], ["/Example.bin"] * 2)
@@ -1185,8 +1186,9 @@ class ManifestHeaderTests(unittest.TestCase):
                 return "repaired", "CDN", 200
 
             with patch.object(repair, "repair_object", side_effect=fake_repair) as recover, \
-                    redirect_stdout(io.StringIO()):
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(repair.collect_manifest_assets(manifests, object()), ([], 1))
+                self.assertIn("Not an SHCC object", errors.getvalue())
                 recover.assert_not_called()
                 self.assertEqual(repair.collect_manifest_assets(
                     manifests, object(), recover_invalid=True), ([], 0))
@@ -1386,7 +1388,8 @@ class HCacheCompletionTests(unittest.TestCase):
         embedded = repair.hashlib.md5(repair.SHCC_PREAMBLE + header[16:]).digest()
         header[:16] = embedded
         chunk = bytes((0,)) + struct.pack("<II", len(header), len(header)) + bytes(header)
-        body = repair.SHCC_PREAMBLE + chunk + b"\x52"
+        trailer = bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00")
+        body = repair.SHCC_PREAMBLE + chunk + trailer + b"\x52"
         return body + struct.pack("<I", repair.crc32c(body))
 
     def test_h_cache_origin_url_uses_manifest_type_and_sentinel_hash(self) -> None:
@@ -1394,6 +1397,59 @@ class HCacheCompletionTests(unittest.TestCase):
             repair._h_cache_origin_url(0xE),
             "https://origin.warframe.com/origin/00000000/0/H.Cache.bin!E_---------------------w",
         )
+
+    def test_official_h_cache_accepts_only_known_empty_slots(self) -> None:
+        digest = bytes(range(16))
+        data = self._h_cache_object([("/B.Cache.Windows.bin", digest)])
+        index = repair._decode_h_cache_object(data, object(), progress_name="H.Cache")
+        self.assertEqual(index.entries["/B.Cache.Windows.bin"], digest)
+        for offset in (-23, -18, -6):
+            with self.subTest(offset=offset):
+                body = bytearray(data[:-4])
+                body[offset + 4] ^= 1
+                invalid = body + struct.pack("<I", repair.crc32c(body))
+                with self.assertRaisesRegex(repair.RepairError, "unexpected trailing data"):
+                    repair._decode_h_cache_object(invalid, object(), progress_name="H.Cache")
+        with self.assertRaisesRegex(repair.RepairError, "CRC32C mismatch"):
+            repair._decode_h_cache_object(data[:-1] + bytes([data[-1] ^ 1]),
+                                          object(), progress_name="H.Cache")
+
+    def test_official_h_cache_fallback_uses_detected_type_and_checks_target(self) -> None:
+        digest = bytes(range(16))
+        for manifest_type in ("D", "E"):
+            with self.subTest(manifest_type=manifest_type), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                directory = root / "0"
+                directory.mkdir()
+                manifest = directory / f"B.Cache.Windows.bin!{manifest_type}_{repair.b64m_encode(digest)}"
+                manifest.write_bytes(b"fixture")
+                captured = repair.manifest_files(root)
+                name = f"H.Cache.bin!{manifest_type}_---------------------w"
+                local = directory / name
+                local.write_bytes(b"invalid")
+                data = self._h_cache_object([("/B.Cache.Windows.bin", digest)])
+                with patch.object(repair, "_curl_download_bytes", return_value=(data, 200)) as download, \
+                        redirect_stdout(io.StringIO()) as console:
+                    result = repair.complete_target_manifests_from_h_cache(root, captured, object())
+                url = f"https://origin.warframe.com/origin/00000000/0/{name}"
+                download.assert_called_once_with(url, name, max_bytes=repair.H_CACHE_MAX_RESPONSE_BYTES)
+                self.assertIn(url, console.getvalue())
+                self.assertEqual(result.state, "verified-complete")
+                self.assertEqual(local.read_bytes(), data)
+                with patch.object(repair, "_curl_download_bytes") as download, redirect_stdout(io.StringIO()):
+                    result = repair.complete_target_manifests_from_h_cache(root, captured, object())
+                download.assert_not_called()
+                self.assertEqual(result.state, "verified-complete")
+
+                # A valid official response for another target must not overwrite
+                # captured data or enable missing-manifest recovery.
+                local.write_bytes(b"invalid")
+                wrong = self._h_cache_object([("/B.Cache.Windows.bin", bytes(16))])
+                with patch.object(repair, "_curl_download_bytes", return_value=(wrong, 200)), \
+                        redirect_stdout(io.StringIO()):
+                    result = repair.complete_target_manifests_from_h_cache(root, captured, object())
+                self.assertEqual(result.state, "unverified")
+                self.assertEqual(local.read_bytes(), b"invalid")
 
     def test_h_cache_parser_exposes_supported_b_cache_families(self) -> None:
         windows = bytes(range(16))
@@ -1876,7 +1932,7 @@ class HCacheCompletionTests(unittest.TestCase):
                 repair,
                 "complete_target_manifests_from_h_cache",
                 side_effect=AssertionError("manifest completion must not start"),
-            ):
+            ), redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(repair.RepairError, "OpenWF trace log is not a file"):
                     repair.run(target_root, base_root, openwf_log=missing_log)
 
@@ -2224,6 +2280,18 @@ class FilesystemDiagnosticTests(unittest.TestCase):
             self.assertEqual(repair._extended_windows_path(original), expected)
         with self.assertRaises(repair.RepairError):
             repair._extended_windows_path(r"C:relative")
+
+    def test_display_path_hides_only_normal_extended_path_prefixes(self):
+        for original, expected in (
+            (r"\\?\C:\Games\Warframe", r"C:\Games\Warframe"),
+            (r"\\?\UNC\server\share\Warframe", r"\\server\share\Warframe"),
+            (r"\\?\unc\server\share\Warframe", r"\\server\share\Warframe"),
+            (r"\\?\Volume{example}\Warframe", r"\\?\Volume{example}\Warframe"),
+            (r"C:\Games\Warframe", r"C:\Games\Warframe"),
+            ("/tmp/Warframe", "/tmp/Warframe"),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual(repair._display_path(original), expected)
 
     @unittest.skipUnless(repair.os.name == "nt", "Windows extended paths")
     def test_long_output_path_can_be_written(self):

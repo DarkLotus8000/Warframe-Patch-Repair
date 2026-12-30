@@ -204,6 +204,14 @@ def _extended_windows_path(absolute: str) -> str:
         return "\\\\?\\UNC\\" + absolute[2:]
     return "\\\\?\\" + absolute
 
+def _display_path(path: Path | str) -> str:
+    value = str(path)
+    if value.casefold().startswith("\\\\?\\unc\\"):
+        return "\\\\" + value[8:]
+    if value.startswith("\\\\?\\") and re.match(r"[A-Za-z]:\\", value[4:]):
+        return value[4:]
+    return value
+
 def _io_path(path: Path) -> Path:
     # Prefix roots before recursive enumeration, not only individual writes:
     # descendants may cross MAX_PATH even when the root itself is short.
@@ -1943,7 +1951,7 @@ def build_type_resolver(
     exe_path = find_warframe_exe(target_root)
     if exe_path is not None:
         try:
-            print(f"[Types] Extracting current-build cache type mappings from: {exe_path}")
+            print(f"[Types] Extracting current-build cache type mappings from: {_display_path(exe_path)}")
             if type_cache is None:
                 current_tables = extract_type_tables_from_exe(exe_path)
             else:
@@ -2070,33 +2078,33 @@ class Oodle:
         if not path.is_file():
             raise RepairError(
                 "Bundled Oodle runtime is missing: "
-                f"{path}. Re-extract the complete repair-script archive; "
+                f"{_display_path(path)}. Re-extract the complete repair-script archive; "
                 "the script does not download Oodle at runtime."
             )
 
         try:
             data = path.read_bytes()
         except OSError as exc:
-            raise RepairError(f"Could not read bundled Oodle runtime {path}: {exc}") from exc
+            raise RepairError(f"Could not read bundled Oodle runtime {_display_path(path)}: {exc}") from exc
 
         if len(data) != OODLE_X64_SIZE:
             raise RepairError(
                 "Bundled Oodle runtime has the wrong size: "
-                f"{len(data)} bytes instead of {OODLE_X64_SIZE}: {path}"
+                f"{len(data)} bytes instead of {OODLE_X64_SIZE}: {_display_path(path)}"
             )
 
         actual_sha256 = hashlib.sha256(data).hexdigest()
         if actual_sha256 != OODLE_X64_SHA256:
             raise RepairError(
                 "Bundled Oodle runtime failed SHA-256 verification: "
-                f"{actual_sha256}: {path}"
+                f"{actual_sha256}: {_display_path(path)}"
             )
 
         try:
             library = self._try_load(path)
         except (AttributeError, OSError) as exc:
             raise RepairError(
-                f"Could not load bundled Oodle runtime {path}: {exc}"
+                f"Could not load bundled Oodle runtime {_display_path(path)}: {exc}"
             ) from exc
 
         self._library = library
@@ -2233,7 +2241,9 @@ def _decode_chunk(
         if end > footer_offset:
             raise RepairError("SHCC header chunk overlaps the footer.")
         if single_header and end != footer_offset:
-            raise RepairError("Manifest is not a single-header SHCC object.")
+            if (footer_offset - end != len(SHCC_EMPTY_CHUNKS)
+                    or data[end:footer_offset] != SHCC_EMPTY_CHUNKS):
+                raise RepairError("Manifest is not a single-header SHCC object (unexpected trailing data).")
     payload = data[start:end]
 
     if chunk_type == 0:
@@ -2247,6 +2257,9 @@ def _decode_chunk(
     raise RepairError(f"Unsupported SHCC chunk type: {chunk_type}")
 
 SHCC_PREAMBLE = b"SHCC\x1F\x00\x00\x00"
+# The official H.Cache has two absent chunk slots after its header, as also
+# validated by Ninja Capture Tool. Reframed research manifests may omit them.
+SHCC_EMPTY_CHUNKS = bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00")
 
 def _unwrap_outer_compressed_shcc(
     data: bytes | bytearray,
@@ -2594,6 +2607,7 @@ def _download_official_h_cache(
 ) -> tuple[bytes | bytearray | None, HCacheIndex | None, str | None, int | None]:
     filename = _h_cache_filename(manifest_type)
     url = _h_cache_origin_url(manifest_type)
+    print(f"[H.Cache] Downloading: {url}")
     last_error: str | None = None
     last_status: int | None = None
 
@@ -2712,8 +2726,8 @@ def _matching_h_cache_index(
             matches, reason, matched = _h_cache_matches_captured(index, manifests)
             if matches:
                 print(
-                    f"[H.Cache] Captured metadata matches {matched}/{len(manifests)} "
-                    "captured B.Cache manifests."
+                    f"[H.Cache] Captured {filename} matches {matched}/{len(manifests)} "
+                    "B.Cache manifests."
                 )
                 return index, manifest_type
             print_warning(
@@ -3882,8 +3896,8 @@ class BaseHeaderCache:
         total = sum(self.type_hint_errors.values())
         if total:
             print(
-                f"[Base] H-cache type metadata unavailable for {total} readable "
-                f"{_plural(total, 'entry', 'entries')}; hash comparison remained usable."
+                f"[Base] Optional H-cache type hints unavailable for {total} "
+                f"{_plural(total, 'entry', 'entries')}; hashes still usable."
             )
 
 def repair_object(
@@ -4111,8 +4125,8 @@ def dump_packages_from_cache(root: Path, output: Path) -> int:
         raise FileExistsError(f"Research output already exists: {output}")
     entry, data = extract_packages_from_cache(root, Oodle())
     digest = _export_buffer(output, data)
-    print(f"[Packages] Source: {entry.cache_path}; {entry.logical_path}")
-    print(f"[Packages] Extracted: {output}; {len(data):,} bytes")
+    print(f"[Packages] Source: {_display_path(entry.cache_path)}; {entry.logical_path}")
+    print(f"[Packages] Extracted: {_display_path(output)}; {len(data):,} bytes")
     print(f"[Packages] SHA-256: {digest}")
     for line in _packages_diagnostics(data):
         print(f"[Packages] {line}")
@@ -4571,7 +4585,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
     # nearly full volume. Do not require another full reserve for the report.
     _export_buffer(output / "report.txt", ("\n".join(report) + "\n").encode("utf-8"), reserve=0)
     print(f"[Metadata] {summary}.")
-    print(f"[Metadata] Report: {output / 'report.txt'}")
+    print(f"[Metadata] Report: {_display_path(output / 'report.txt')}")
     return 1 if errors or not exported else 0
 
 def _packages_u32(data: bytes, offset: int, what: str) -> int:
@@ -5756,7 +5770,7 @@ def _print_installed_cache_summary(
 ) -> None:
     matched_entries = sum(len(entries) if isinstance(entries, list) else 1
                           for entries in cache.entries.values())
-    print(f"{label}: {cache.cache_dir}")
+    print(f"{label}: {_display_path(cache.cache_dir)}")
     print(
         f"{label} targeted matches: {matched_entries} "
         f"across {requested_paths} requested logical {_plural(requested_paths, 'path')}"
@@ -6000,8 +6014,8 @@ def run(
     manifests = manifest_files(content_root)
     oodle = Oodle(parallel=True) if parallel_oodle else Oodle()
 
-    print(f"Warframe/update-patch root: {target_root}")
-    print(f"OpenWF Content: {content_root}")
+    print(f"Warframe/update-patch root: {_display_path(target_root)}")
+    print(f"OpenWF Content: {_display_path(content_root)}")
 
     manifest_staging: tempfile.TemporaryDirectory[str] | None = None
     manifest_evidence_root = content_root
@@ -6107,7 +6121,7 @@ def run(
 
         print()
         print("[Mode] Full update-patch completion.")
-        print(f"[Base] Original unupdated Steam base: {base_root}")
+        print(f"[Base] Original unupdated Steam base: {_display_path(base_root)}")
         print(
             "[Base] Comparing target manifest hashes against the base H cache. "
             "Changed/new assets are patch candidates; manifest FontCache assets are "
@@ -6210,7 +6224,7 @@ def run(
     if section_mode == "only-stripped":
         stripped_output_root = _create_stripped_output_root(stripped_output)
         repair_content_root = stripped_output_root / "OpenWF" / "Content"
-        print(f"[Sections] Stripped output: {stripped_output_root}")
+        print(f"[Sections] Stripped output: {_display_path(stripped_output_root)}")
         print("[Sections] Source patch OpenWF/Content is not modified; output uses the same OpenWF/Content layout.")
 
     print()
@@ -6350,7 +6364,7 @@ def run(
 
     if log_path is not None:
         print()
-        print(f"[OpenWF] Trace log: {log_path}")
+        print(f"[OpenWF] Trace log: {_display_path(log_path)}")
         if not openwf_session_found:
             print_warning(
                 "No current-session 'Using log file:' marker was found; exact 404 recovery "
@@ -6408,7 +6422,7 @@ def run(
 
     print()
     if oodle.path is not None:
-        print(f"Oodle: {oodle.path}")
+        print(f"Oodle: {_display_path(oodle.path)}")
 
     summary_label = (
         "Stripped export"
@@ -6501,7 +6515,7 @@ def run(
         return 1
 
     if section_mode == "only-stripped" and stripped_output_root is not None:
-        print(f"Stripped export completed successfully: {stripped_output_root}")
+        print(f"Stripped export completed successfully: {_display_path(stripped_output_root)}")
     else:
         print("Repair completed successfully.")
     return 0

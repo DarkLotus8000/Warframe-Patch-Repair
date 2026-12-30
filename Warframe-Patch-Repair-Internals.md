@@ -284,7 +284,9 @@ before verification.
 
 The sentinel filename deliberately does not carry H.Cache's real object hash. The repairer
 therefore verifies its SHCC CRC32C and recomputes the embedded H-only object hash from the
-decoded header payload before trusting the table.
+decoded header payload before trusting the table. The official SHCC representation
+contains two empty chunk slots (18 bytes) before the CRC32C footer, while compact
+reframed metadata can omit them. Both forms are accepted; other trailing data is rejected.
 
 Version matching is conservative. Every B.Cache manifest already present in the capture must:
 
