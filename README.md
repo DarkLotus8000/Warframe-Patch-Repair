@@ -65,7 +65,7 @@ py warframe_patch_repair.py "D:\Warframe\Original-Steam-Base" --extract-metadata
 py warframe_patch_repair.py "D:\Warframe\Live" --extract-metadata "U45-target-metadata"
 ```
 
-Collects available EXE, build label, Packages.bin, dependency/language metadata, H.Cache/B.Cache manifests, TOCs and small cache samples (not full archives). See `report.txt`; missing optional metadata is not an error.
+Collects available EXE, build label, Packages.bin, dependency/language metadata, H.Cache.bin/B.Cache manifests, TOCs and small cache samples (not full archives). See `report.txt`; missing optional metadata is not an error.
 
 To extract only Packages.bin:
 

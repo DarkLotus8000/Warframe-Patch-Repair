@@ -795,6 +795,53 @@ class StrippedPreflightTests(unittest.TestCase):
             verify.assert_called_once()
             self.assertEqual(write.call_args.args[:2], (target / name, b"fixture"))
 
+class QuickEditTests(unittest.TestCase):
+    def test_quick_edit_is_disabled_and_restored_even_on_interrupt(self):
+        for redirected in (False, True):
+            with self.subTest(redirected=redirected):
+                kernel = Mock()
+                kernel.GetStdHandle.return_value = 100
+                kernel.CreateFileW.return_value = 200
+
+                def get_mode(handle, pointer):
+                    if redirected and handle == 100:
+                        return 0
+                    ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value = 0xC7
+                    return 1
+
+                kernel.GetConsoleMode.side_effect = get_mode
+                handle = 200 if redirected else 100
+                with patch.object(repair.os, "name", "nt"), patch.object(
+                    repair.ctypes, "WinDLL", return_value=kernel, create=True
+                ), self.assertRaises(KeyboardInterrupt):
+                    with repair.windows_quick_edit_disabled():
+                        kernel.SetConsoleMode.assert_called_once_with(handle, 0x87)
+                        raise KeyboardInterrupt
+                self.assertEqual([call.args for call in kernel.SetConsoleMode.call_args_list],
+                                 [(handle, 0x87), (handle, 0xC7)])
+                if redirected:
+                    kernel.CreateFileW.assert_called_once_with("CONIN$", 0x80000000, 3, None, 3, 0, None)
+                    kernel.CloseHandle.assert_called_once_with(200)
+                else:
+                    kernel.CreateFileW.assert_not_called()
+                    kernel.CloseHandle.assert_not_called()
+
+    def test_already_disabled_quick_edit_is_left_unchanged(self):
+        kernel = Mock()
+        kernel.GetStdHandle.return_value = 100
+
+        def get_mode(_handle, pointer):
+            ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value = 0x87
+            return 1
+
+        kernel.GetConsoleMode.side_effect = get_mode
+        with patch.object(repair.os, "name", "nt"), patch.object(
+            repair.ctypes, "WinDLL", return_value=kernel, create=True
+        ), repair.windows_quick_edit_disabled():
+            pass
+        kernel.SetConsoleMode.assert_not_called()
+        kernel.CreateFileW.assert_not_called()
+
 class BaseComparisonTests(unittest.TestCase):
     @staticmethod
     def asset(name, digest):
@@ -895,6 +942,67 @@ class BaseComparisonTests(unittest.TestCase):
                 changed, unchanged, unknown, hints = repair.classify_manifest_against_base(assets, base)
             opened.assert_called_once()
             self.assertEqual((changed, unchanged, unknown, hints), ([], 0, 2, {}))
+
+    def test_conflicting_locale_types_do_not_resurface_as_group_hint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            digest = bytes(range(16))
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            def header(type_id):
+                return digest + struct.pack("<III", 0, 0, type_id)
+            for locale, ids in (("en", (0x44, 0x45)), ("de", (0x44,))):
+                path = root / f"H.Misc_{locale}.toc"
+                path.write_bytes(toc + b"".join(
+                    repair.TOC_ENTRY.pack(i * 28, 1, 28, 28, 0, 0, b"A")
+                    for i in range(len(ids))
+                ))
+                path.with_suffix(".cache").write_bytes(b"".join(header(t) for t in ids))
+            assets = [repair.ManifestAsset(f"0_{locale}", "packed", "/A", digest, 0)
+                      for locale in ("en", "de", "ja")]
+            keys = {(asset.namespace, asset.logical_path) for asset in assets}
+            for workers in (1, 4):
+                with self.subTest(workers=workers), redirect_stdout(io.StringIO()):
+                    base = repair.BaseHeaderCache(root, keys, object(), workers=workers)
+                    changed, unchanged, unknown, hints = repair.classify_manifest_against_base(
+                        assets, base, workers=workers
+                    )
+                    self.assertEqual((changed, unchanged, unknown), ([assets[2]], 2, 0))
+                    self.assertEqual(hints, {("0_en", "/A"): None, ("0_de", "/A"): 0x44})
+                    self.assertEqual(repair._group_namespace_type_hints(hints, {("0", "/A")}), {})
+
+    def test_archive_access_error_is_not_retried_for_every_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"B")
+            (root / "H.Misc.toc").write_bytes(toc)
+            assets = [self.asset("A", bytes(16)), self.asset("B", bytes(16))]
+            for workers in (1, 4):
+                base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/B")}, object(), workers=workers)
+                with patch.object(Path, "open", side_effect=PermissionError("denied")) as opened, \
+                        redirect_stdout(io.StringIO()):
+                    result = repair.classify_manifest_against_base(assets, base, workers=workers)
+                opened.assert_called_once()
+                self.assertEqual(result, ([], 0, 2, {}))
+
+    def test_entry_read_error_does_not_mark_entire_archive_unreadable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            toc = struct.pack("<II", repair.TOC_MAGIC, 20)
+            toc += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"A")
+            toc += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"B")
+            (root / "H.Misc.toc").write_bytes(toc)
+            (root / "H.Misc.cache").write_bytes(bytes(32))
+            assets = [self.asset("A", bytes(16)), self.asset("B", bytes(16))]
+            for workers in (1, 4):
+                base = repair.BaseHeaderCache(root, {("0", "/A"), ("0", "/B")}, object(), workers=workers)
+                with patch.object(repair, "_read_cache_entry_from_stream",
+                                  side_effect=[OSError("read failed"), bytes(16)]) as read, \
+                        redirect_stdout(io.StringIO()):
+                    result = repair.classify_manifest_against_base(assets, base, workers=workers)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(result, ([], 1, 1, {}))
 
     def test_partial_toc_does_not_prove_changed_or_new(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1555,7 +1663,7 @@ class HCacheCompletionTests(unittest.TestCase):
     def _header(entries: list[tuple[str, bytes]], version: int = 13) -> bytes:
         data = bytearray(20)
         struct.pack_into("<I", data, 16, version)
-        # Real H.Cache manifests include an empty leading group before the
+        # Real H.Cache.bin manifests include an empty leading group before the
         # populated path/hash group.
         data.extend(struct.pack("<I", 0))
         data.extend(struct.pack("<I", len(entries)))
@@ -2370,6 +2478,41 @@ class ShccOodleTests(unittest.TestCase):
             self.assertTrue(mapped.closed)
             self.assertEqual(destination.read_bytes(), data)
             self.assertEqual(list(root.glob(".wfpr-*.tmp")), [])
+
+    def test_mapped_compressed_chunk_releases_view_on_success_and_failure(self):
+        digest = bytes(range(16))
+        block = b"\x8Ctest"
+        framed = struct.pack(">II", 0x80000000 | (len(block) << 2), (len(digest) << 5) | 1) + block
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, len(digest), len(framed)) + framed + b"\x52"
+        data = body + struct.pack("<I", repair.crc32c(body))
+        with tempfile.TemporaryDirectory() as temp, patch.object(repair, "VERIFY_PROGRESS_MIN_BYTES", 1):
+            path = Path(temp) / "object"
+            path.write_bytes(data)
+            decoder = Mock()
+            decoder.decompress.return_value = digest
+            with repair._local_object_data(path) as mapped:
+                repair.validate_shcc(mapped, repair.b64m_encode(digest), decoder)
+            self.assertTrue(mapped.closed)
+            decoder.decompress.assert_called_once_with(block, 16)
+            decoder.decompress.side_effect = repair.RepairError("decode failed")
+            with self.assertRaisesRegex(repair.RepairError, "decode failed"):
+                with repair._local_object_data(path) as mapped:
+                    repair.validate_shcc(mapped, repair.b64m_encode(digest), decoder)
+            self.assertTrue(mapped.closed)
+
+    def test_missing_oodle_runtime_is_not_an_asset_verification_failure(self):
+        block = b"\x8Ctest"
+        digest = bytes(range(16))
+        framed = struct.pack(">II", 0x80000000 | (len(block) << 2), (len(digest) << 5) | 1) + block
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, len(digest), len(framed)) + framed + b"\x52"
+        data = body + struct.pack("<I", repair.crc32c(body))
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            repair, "bundled_oodle_path", return_value=Path(temp) / "missing.dll"
+        ), patch.object(repair, "_curl_download_bytes", return_value=(data, 200)) as download:
+            with self.assertRaisesRegex(repair.OodleRuntimeError, "runtime is missing"):
+                repair.download_asset("https://example.invalid/object", display_name="object",
+                                      expected_hash=repair.b64m_encode(digest), oodle=repair.Oodle())
+            download.assert_called_once()
 
     def test_direct_shcc_corrupted_crc_is_rejected(self) -> None:
         data = bytearray(self._direct_shcc(bytes(range(16))))

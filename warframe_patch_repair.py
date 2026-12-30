@@ -830,6 +830,8 @@ def windows_quick_edit_disabled():
         return
 
     state: tuple[object, int] | None = None
+    opened = None
+    console_found = False
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetStdHandle.argtypes = [ctypes.c_int32]
@@ -838,19 +840,45 @@ def windows_quick_edit_disabled():
         kernel32.GetConsoleMode.restype = ctypes.c_int
         kernel32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         kernel32.SetConsoleMode.restype = ctypes.c_int
-        handle = kernel32.GetStdHandle(-10)
         invalid = ctypes.c_void_p(-1).value
-        if handle not in (None, 0, invalid):
+
+        def disable(handle) -> bool:
+            nonlocal state, console_found
+            if handle in (None, 0, invalid):
+                return False
             mode = ctypes.c_uint32()
-            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                previous = int(mode.value)
-                quick_edit = 0x0040
-                extended_flags = 0x0080
-                updated = (previous | extended_flags) & ~quick_edit
-                if kernel32.SetConsoleMode(handle, updated):
-                    state = (handle, previous)
+            if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                return False
+            console_found = True
+            previous = int(mode.value)
+            if not previous & 0x0040:  # ENABLE_QUICK_EDIT_MODE
+                return True
+            updated = (previous | 0x0080) & ~0x0040  # ENABLE_EXTENDED_FLAGS
+            if not kernel32.SetConsoleMode(handle, updated):
+                return False
+            state = (handle, previous)
+            return True
+
+        if not disable(kernel32.GetStdHandle(-10)):
+            # An attached classic console can still pause stdout when stdin was
+            # redirected. Open its actual input device instead of the pipe/file.
+            kernel32.CreateFileW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.CreateFileW("CONIN$", 0x80000000, 3, None, 3, 0, None)
+            if handle not in (None, 0, invalid):
+                opened = handle
+                disabled = disable(handle)
+            else:
+                disabled = False
+            if not disabled and console_found:
+                print_warning("Could not disable console QuickEdit; avoid selecting text while repair runs.")
     except (AttributeError, OSError, TypeError, ValueError):
-        state = None
+        pass
 
     try:
         yield
@@ -859,6 +887,11 @@ def windows_quick_edit_disabled():
             handle, previous = state
             try:
                 kernel32.SetConsoleMode(handle, previous)
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+        if opened is not None:
+            try:
+                kernel32.CloseHandle(opened)
             except (AttributeError, OSError, TypeError, ValueError):
                 pass
 
@@ -899,6 +932,9 @@ PACKAGES_OBJECT_RE = re.compile(
 )
 class RepairError(RuntimeError):
     pass
+
+class OodleRuntimeError(RuntimeError):
+    """A local decoder installation failure, not a damaged asset."""
 
 def _validate_download_workers(workers: int) -> None:
     if type(workers) is not int or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
@@ -1701,16 +1737,19 @@ def _namespace_group(namespace: str) -> str:
     return "0" if namespace.startswith("0") else namespace
 
 def _record_type_consensus(hints: dict[tuple[str, str], int | None],
-                           key: tuple[str, str], type_id: int) -> None:
+                           key: tuple[str, str], type_id: int | None) -> None:
     if hints.setdefault(key, type_id) != type_id:
         hints[key] = None
 
 def _group_namespace_type_hints(
-    hints: dict[tuple[str, str], int],
+    hints: dict[tuple[str, str], int | None],
     target_groups: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str], int]:
     grouped: dict[tuple[str, str], int | None] = {}
+    paths = {path for _, path in target_groups} if target_groups is not None else None
     for (namespace, logical_path), type_id in hints.items():
+        if paths is not None and logical_path not in paths:
+            continue
         key = (_namespace_group(namespace), logical_path)
         if target_groups is None or key in target_groups:
             _record_type_consensus(grouped, key, type_id)
@@ -2164,7 +2203,7 @@ class Oodle:
 
         path = bundled_oodle_path()
         if not path.is_file():
-            raise RepairError(
+            raise OodleRuntimeError(
                 "Bundled Oodle runtime is missing: "
                 f"{_display_path(path)}. Re-extract the complete repair-script archive; "
                 "the script does not download Oodle at runtime."
@@ -2173,17 +2212,17 @@ class Oodle:
         try:
             data = path.read_bytes()
         except OSError as exc:
-            raise RepairError(f"Could not read bundled Oodle runtime {_display_path(path)}: {exc}") from exc
+            raise OodleRuntimeError(f"Could not read bundled Oodle runtime {_display_path(path)}: {exc}") from exc
 
         if len(data) != OODLE_X64_SIZE:
-            raise RepairError(
+            raise OodleRuntimeError(
                 "Bundled Oodle runtime has the wrong size: "
                 f"{len(data)} bytes instead of {OODLE_X64_SIZE}: {_display_path(path)}"
             )
 
         actual_sha256 = hashlib.sha256(data).hexdigest()
         if actual_sha256 != OODLE_X64_SHA256:
-            raise RepairError(
+            raise OodleRuntimeError(
                 "Bundled Oodle runtime failed SHA-256 verification: "
                 f"{actual_sha256}: {_display_path(path)}"
             )
@@ -2191,7 +2230,7 @@ class Oodle:
         try:
             library = self._try_load(path)
         except (AttributeError, OSError) as exc:
-            raise RepairError(
+            raise OodleRuntimeError(
                 f"Could not load bundled Oodle runtime {_display_path(path)}: {exc}"
             ) from exc
 
@@ -2260,7 +2299,7 @@ def _chunk_header(
     return chunk_type, decompressed_size, compressed_size, payload_start, payload_end
 
 def _decompress_oodle_payload(
-    payload: bytes | bytearray,
+    payload: bytes | bytearray | memoryview,
     expected_size: int,
     oodle: Oodle,
     *,
@@ -2290,7 +2329,7 @@ def _decompress_oodle_payload(
                 raise RepairError("Truncated Oodle block.")
             if decompressed_size > expected_size - len(output):
                 raise RepairError("Oodle block exceeds remaining SHCC output.")
-            block = payload[offset:offset + compressed_size]
+            block = bytes(payload[offset:offset + compressed_size])
             offset += compressed_size
 
             if not block or block[0] != 0x8C:
@@ -2337,20 +2376,19 @@ def _decode_chunk(
             if (footer_offset - end != len(SHCC_EMPTY_CHUNKS)
                     or data[end:footer_offset] != SHCC_EMPTY_CHUNKS):
                 raise RepairError("Manifest is not a single-header SHCC object (unexpected trailing data).")
-    payload = data[start:end]
-
     if chunk_type == 0:
         if compressed_size != decompressed_size:
             raise RepairError("Invalid uncompressed SHCC chunk sizes.")
-        return payload, end
+        return data[start:end], end
     if chunk_type == 2:
-        return _decompress_oodle_payload(payload, decompressed_size, oodle,
-                                         progress_name=progress_name), end
+        with memoryview(data)[start:end] as payload:
+            return _decompress_oodle_payload(payload, decompressed_size, oodle,
+                                             progress_name=progress_name), end
 
     raise RepairError(f"Unsupported SHCC chunk type: {chunk_type}")
 
 SHCC_PREAMBLE = b"SHCC\x1F\x00\x00\x00"
-# The official H.Cache has two absent chunk slots after its header, as also
+# The official H.Cache.bin has two absent chunk slots after its header, as also
 # validated by Ninja Capture Tool. Reframed research manifests may omit them.
 SHCC_EMPTY_CHUNKS = bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00")
 
@@ -2556,10 +2594,10 @@ class ManifestCoverageResult:
         return self.state in {"verified-complete", "verified-recovered"}
 
 def parse_h_cache_header(header: bytes) -> HCacheIndex:
-    # H.Cache is the meta-manifest above the B.Cache families. Existing cache
+    # H.Cache.bin is the meta-manifest above the B.Cache families. Existing cache
     # tooling uses the same fixed 20-byte prefix followed by one or more groups
     # of path/hash records. Keep this parser structural rather than pinning its
-    # version so older target captures can still use H.Cache completion.
+    # version so older target captures can still use H.Cache.bin completion.
     if len(header) < 20:
         raise RepairError("H.Cache header is too short.")
 
@@ -3222,6 +3260,10 @@ def download_asset(
                             display_name if overall_progress is None else None
                         ),
                     )
+                except OodleRuntimeError:
+                    if overall_progress is not None:
+                        overall_progress.rollback_attempt()
+                    raise
                 except RepairError as exc:
                     if overall_progress is not None:
                         overall_progress.rollback_attempt()
@@ -3792,15 +3834,13 @@ def _base_h_toc_files(cache_dir: Path) -> list[Path]:
         return sorted(
             (
                 path
-                for path in cache_dir.glob("H.*.toc")
-                if (
-                    path.is_file()
-                    and path.name.startswith("H.")
-                    and path.name.casefold().endswith(".toc")
-                    and path.name[2:-4]
-                )
+                for path in cache_dir.iterdir()
+                if path.name.startswith("H.")
+                and path.name.casefold().endswith(".toc")
+                and path.name[2:-4]
+                and path.is_file()
             ),
-            key=lambda path: path.name.casefold(),
+            key=lambda path: (path.name.casefold(), path.name),
         )
     except OSError as exc:
         raise RepairError(
@@ -3861,7 +3901,7 @@ class BaseHeaderCache:
         self._stream: BinaryIO | None = None
         self._stream_path: Path | None = None
         self._stream_size = 0
-        self._missing_archives: dict[Path, str] = {}
+        self._unreadable_archives: dict[Path, str] = {}
 
         if target_keys:
             self._scan(target_keys, workers)
@@ -3975,23 +4015,26 @@ class BaseHeaderCache:
         self._stream_path = None
 
     def _read_raw_header(self, entry: CacheEntry) -> bytes:
-        try:
-            if self._stream_path != entry.cache_path:
-                self.close()
+        if self._stream_path != entry.cache_path:
+            self.close()
+            try:
                 self._stream = entry.cache_path.open("rb")
                 self._stream_size = os.fstat(self._stream.fileno()).st_size
                 self._stream_path = entry.cache_path
-            assert self._stream is not None
-            raw = _read_cache_entry_from_stream(entry, self._stream, self._stream_size)
-        except FileNotFoundError as exc:
-            self.close()
-            reason = f"Could not read {entry.cache_path}: {exc}"
-            self._missing_archives[entry.cache_path] = reason
-            raise RepairError(reason) from exc
+            except OSError as exc:
+                self.close()
+                # Archive-level access failures affect every entry in this
+                # immutable base. Don't repeatedly reopen an inaccessible file.
+                reason = f"Could not read {entry.cache_path}: {exc}"
+                self._unreadable_archives[entry.cache_path] = reason
+                raise RepairError(reason) from exc
+        assert self._stream is not None
+        try:
+            return _read_cache_entry_from_stream(entry, self._stream, self._stream_size)
         except OSError as exc:
             self.close()
+            # A failed read can be entry-specific; don't poison the archive.
             raise RepairError(f"Could not read {entry.cache_path}: {exc}") from exc
-        return raw
 
     def _read_header(self, entry: CacheEntry) -> bytes:
         return _decode_cache_entry(entry, self._read_raw_header(entry), self.oodle)
@@ -4002,7 +4045,7 @@ class BaseHeaderCache:
         incomplete = False
         if entries is not None:
             for entry in entries if isinstance(entries, list) else (entries,):
-                reason = self._missing_archives.get(entry.cache_path)
+                reason = self._unreadable_archives.get(entry.cache_path)
                 if reason is None:
                     try:
                         data.append((entry, self._read_raw_header(entry)))
@@ -4077,8 +4120,8 @@ class BaseHeaderCache:
             return result, had_read_error
         for entry in entries if isinstance(entries, list) else (entries,):
             # The original base must remain unchanged during comparison.
-            if self._missing_archives:
-                reason = self._missing_archives.get(entry.cache_path)
+            if self._unreadable_archives:
+                reason = self._unreadable_archives.get(entry.cache_path)
                 if reason is not None:
                     had_read_error = True
                     self.read_errors[(entry.cache_path.name, reason)] += 1
@@ -4558,7 +4601,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                         return
                     h_indexes[digest] = index
                     if not wrapped or data[8] != 0:
-                        # Reframe decoded or compressed H.Cache once. A direct
+                        # Reframe decoded or compressed H.Cache.bin once. A direct
                         # type-0 object is already the uncompressed representation.
                         wrapper = _wrap_research_manifest(header)
                         save((Path("reframed") / relative).with_suffix(".bin.shcc"), source, wrapper)
@@ -4574,7 +4617,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                     b_verified_hashes[name].add(digest)
         except InsufficientDiskSpaceError:
             raise
-        except RepairError as exc:
+        except (RepairError, OodleRuntimeError) as exc:
             report.append(f"  Manifest diagnostic unavailable: {exc}")
 
     def inspect_languages(data: bytes | mmap.mmap, digest: str) -> None:
@@ -4741,7 +4784,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
                     try:
                         data = _decode_cache_entry(entry, raw, oodle,
                                                    progress_name=relative.name if is_metadata else None)
-                    except RepairError as exc:
+                    except (RepairError, OodleRuntimeError) as exc:
                         if is_metadata:
                             try:
                                 save(relative.with_suffix(relative.suffix + ".raw"), source, raw)
@@ -4775,7 +4818,7 @@ def dump_research_metadata(root: Path, output: Path) -> int:
         except OSError as exc:
             failure(cache_path.name, exc)
 
-    # Compare each verified H.Cache independently. Do not select by timestamp
+    # Compare each verified H.Cache.bin independently. Do not select by timestamp
     # or merge contradictory manifests from different installed states.
     for digest, index in h_indexes.items():
         expected = [
@@ -5306,12 +5349,9 @@ def _load_packages_parent_index(
             )
             progress.render(styled, plain, force=True)
             try:
-                data = path.read_bytes()
-                progress.finish()
-                try:
+                with _local_object_data(path) as data:
+                    progress.finish()
                     header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
-                finally:
-                    del data
                 filename_hash = match.group("hash")
                 actual_hash = b64m_encode(digest)
                 if actual_hash != filename_hash:
@@ -5379,7 +5419,8 @@ def _packages_parent_chain(
     return chain
 
 def _read_manifest_header(path: Path, expected_hash: str, oodle: Oodle) -> bytes:
-    header, digest = shcc_header_and_hash(path.read_bytes(), oodle, progress_name=path.name)
+    with _local_object_data(path) as data:
+        header, digest = shcc_header_and_hash(data, oodle, progress_name=path.name)
     actual_hash = b64m_encode(digest)
     if actual_hash != expected_hash:
         raise RepairError(
@@ -5548,12 +5589,11 @@ def classify_manifest_against_base(
     base_cache: BaseHeaderCache,
     *,
     workers: int = 1,
-) -> tuple[list[ManifestAsset], int, int, dict[tuple[str, str], int]]:
+) -> tuple[list[ManifestAsset], int, int, dict[tuple[str, str], int | None]]:
     changed: list[ManifestAsset] = []
     unchanged = 0
     unknown = 0
-    base_type_hints: dict[tuple[str, str], int] = {}
-    ambiguous_hints: set[tuple[str, str]] = set()
+    base_type_hints: dict[tuple[str, str], int | None] = {}
     ordered = sorted(assets, key=base_cache.read_order)
 
     def sequential_metadata():
@@ -5567,31 +5607,30 @@ def classify_manifest_against_base(
     try:
         items = ((asset, metadata, incomplete) for group, metadata, incomplete in groups for asset in group)
         for index, (asset, metadata, incomplete) in enumerate(items, 1):
-            key = (asset.namespace, asset.logical_path)
-            exact = [item for item in metadata if item[0] == asset.manifest_hash]
+            # Most installed paths have exactly one base entry. Avoid
+            # allocating a match list and a set for every ordinary asset.
+            if len(metadata) == 1:
+                digest, type_id, _ = metadata[0]
+                exact = digest == asset.manifest_hash
+                if not incomplete and type_id is not None:
+                    _record_type_consensus(base_type_hints, (asset.namespace, asset.logical_path), type_id)
+            else:
+                matches = [item for item in metadata if item[0] == asset.manifest_hash] if metadata else []
+                exact = bool(matches)
+                if metadata and not incomplete:
+                    types = {type_id for _, type_id, _ in (matches or metadata) if type_id is not None}
+                    if types:
+                        # Keep explicit conflicts so a different locale cannot
+                        # resurrect an ambiguous namespace-group type hint.
+                        hint = next(iter(types)) if len(types) == 1 else None
+                        _record_type_consensus(base_type_hints, (asset.namespace, asset.logical_path), hint)
 
             if exact:
                 unchanged += 1
-                candidates = exact if not incomplete else []
             elif incomplete:
                 unknown += 1
-                candidates = []
             else:
                 changed.append(asset)
-                candidates = metadata
-
-            types = {type_id for _hash, type_id, _entry in candidates if type_id is not None}
-            if len(types) > 1:
-                ambiguous_hints.add(key)
-                base_type_hints.pop(key, None)
-            elif len(types) == 1 and key not in ambiguous_hints:
-                hint = next(iter(types))
-                previous_hint = base_type_hints.get(key)
-                if previous_hint is not None and previous_hint != hint:
-                    ambiguous_hints.add(key)
-                    base_type_hints.pop(key, None)
-                else:
-                    base_type_hints[key] = hint
 
             if index == 1 or index % 256 == 0 or index == len(assets):
                 progress.update(
@@ -6390,7 +6429,7 @@ def run(
             repair_assets,
             unchanged_base,
             unknown_base,
-            base_type_hints,
+            all_base_type_hints,
         ) = classify_manifest_against_base(manifest_assets, base_cache, workers=download_workers)
         changed_new_candidates = len(repair_assets)
         fontcache_assets = [
@@ -6413,10 +6452,10 @@ def run(
         repair_assets.extend(proactive_fontcache)
         needed_base_keys = {(asset.namespace, asset.logical_path) for asset in repair_assets}
         needed_groups = {(_namespace_group(namespace), path) for namespace, path in needed_base_keys}
-        base_group_type_hints = _group_namespace_type_hints(base_type_hints, needed_groups)
-        base_type_hints = {key: value for key, value in base_type_hints.items()
-                           if key in needed_base_keys}
-        del needed_base_keys, needed_groups, repair_keys
+        base_group_type_hints = _group_namespace_type_hints(all_base_type_hints, needed_groups)
+        base_type_hints = {key: hint for key in needed_base_keys
+                           if (hint := all_base_type_hints.get(key)) is not None}
+        del all_base_type_hints, needed_base_keys, needed_groups, repair_keys
 
         print(
             "[Base] Comparison result: "
@@ -6980,7 +7019,7 @@ def _main() -> int:
     except KeyboardInterrupt:
         print_warning("Interrupted by user.", file=sys.stderr)
         return 130
-    except (RepairError, OSError) as exc:
+    except (RepairError, OodleRuntimeError, OSError) as exc:
         print_error(str(exc), file=sys.stderr)
         return 1
     finally:

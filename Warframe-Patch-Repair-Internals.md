@@ -17,7 +17,7 @@ build's bytes or fabricate metadata simply to make repair succeed.
   evidence and optional type hints. They are not CDN objects.
 - Target patch: `Warframe.x64.exe` and `OpenWF/Content/{0,0_<language>,9,A}/...`.
   Content roots are checked only at `<root>/OpenWF/Content`, `<root>/OpenWF`,
-  `<root>/Content` and `<root>`. Prefer B.Cache evidence over H.Cache-only roots;
+  `<root>/Content` and `<root>`. Prefer B.Cache evidence over H.Cache.bin-only roots;
   never recursively guess an unrelated patch.
 - Target installation: represented by the target manifests during repair; a complete
   installed target is not required.
@@ -233,7 +233,7 @@ Deduplicate by `(namespace, logical_path, manifest_hash)`.
 Multiple captured target manifests for one cache family/language make the target
 ambiguous. Reject them rather than merging or choosing by filesystem timestamp.
 
-## 5.5 H.Cache meta-manifest completion
+## 5.5 H.Cache.bin meta-manifest completion
 
 `H.Cache.bin` sits one level above the B.Cache manifests. Its decoded header uses a 20-byte
 prefix followed by grouped path/hash records. The repairer structurally parses that table and
@@ -246,12 +246,12 @@ captured B.Cache files. For U44 that is type `E`, producing:
 https://origin.warframe.com/origin/00000000/0/H.Cache.bin!E_---------------------w
 ```
 
-Use the observed manifest type for older builds too. Prefer verified local H.Cache;
+Use the observed manifest type for older builds too. Prefer verified local H.Cache.bin;
 fetch the official object only when local evidence is absent, unreadable or mismatched.
 Cap both local and streamed official inputs and the decoded header at 16 MiB,
 checking file size or Content-Length as well as actual bytes.
 
-The sentinel filename deliberately does not carry H.Cache's real object hash. The repairer
+The sentinel filename deliberately does not carry H.Cache.bin's real object hash. The repairer
 therefore verifies its SHCC CRC32C and recomputes the embedded H-only object hash from the
 decoded header payload before trusting the table. The official SHCC representation
 contains two empty chunk slots (18 bytes) before the CRC32C footer, while compact
@@ -259,27 +259,27 @@ reframed metadata can omit them. Both forms are accepted; other trailing data is
 
 Version matching is conservative. Every B.Cache manifest already present in the capture must:
 
-1. exist in H.Cache under the same logical path; and
+1. exist in H.Cache.bin under the same logical path; and
 2. have exactly the same 16-byte target hash as the captured `B.Cache.*!TYPE_HASH` filename.
 
-If any overlapping manifest disagrees, the H.Cache candidate is treated as another build and
-no missing B.Cache files are downloaded from it. When all overlaps match, H.Cache becomes the
+If any overlapping manifest disagrees, the H.Cache.bin candidate is treated as another build and
+no missing B.Cache files are downloaded from it. When all overlaps match, H.Cache.bin becomes the
 authoritative family inventory for that target and the repairer downloads each missing B.Cache
-object by its exact H.Cache hash before parsing target assets.
+object by its exact H.Cache.bin hash before parsing target assets.
 
 The `/B.Cache.Windows.bin` hash identifies the build in OpenWF; all captured overlaps
-must still agree. H.Cache recovers omitted families (e.g. language assets captured
+must still agree. H.Cache.bin recovers omitted families (e.g. language assets captured
 without a fresh B.Cache request) without guessing the family list.
 
 With zero captured B.Cache manifests, only a CRC- and self-hash-verified local
-H.Cache may bootstrap recovery; never assume the live sentinel identifies the
+H.Cache.bin may bootstrap recovery; never assume the live sentinel identifies the
 historical target.
 
-If no H.Cache candidate can be verified, the script may continue best-effort with the B.Cache
+If no H.Cache.bin candidate can be verified, the script may continue best-effort with the B.Cache
 manifests that are already present, but manifest coverage is explicitly marked `unverified`.
 Unverified coverage forces an incomplete/non-zero result even if all discovered
 assets succeed. A captured B.Cache with an unreadable SHCC or mismatched embedded
-hash is recovered by exact object name only after H.Cache verifies the target
+hash is recovered by exact object name only after H.Cache.bin verifies the target
 coverage. Unsupported decoded versions/layouts are not retried as corruption.
 
 # 6. SHCC containers and object verification
@@ -369,7 +369,8 @@ Any other chunk type is rejected rather than guessed.
 # 7. Oodle runtime policy
 
 Load only the bundled `oo2core_9.dll` beside the script, verifying its pinned
-size and SHA-256. Do not fetch it or search installations/system paths.
+size and SHA-256. Installation failures stop repair, rather than retrying assets.
+Do not fetch it or search installations/system paths.
 
 Current pinned values in the source are:
 
@@ -915,7 +916,8 @@ source patch in this mode.
   `info & 0x1FFFFFFF` for actual CDN candidates. Keep preflight and downloaded
   results separate; no merged result table or duplicate planned-key index.
   Verified stripped exports may be copied from the same preflight buffer or mapping.
-  Large local objects are memory-mapped; Oodle uses existing input buffers.
+  Large local objects and manifests are memory-mapped; compressed SHCC chunks
+  use views and copy only individual Oodle blocks.
   A planning call without a result consumer remains read-only. Free rejected buffers before
   downloading replacements or retrying failed verification. No persistent
   verification cache based on timestamps.
@@ -972,7 +974,8 @@ rename asset filenames to accommodate legacy MAX_PATH.
 
 Throttle transient cyan progress rendering and clear the row before permanent
 messages. Preserve deterministic result order, suppress nested worker progress,
-honor NO_COLOR and redirected output, and disable Windows QuickEdit during long work.
+honor NO_COLOR and redirected output. Disable Windows QuickEdit during repair
+and extraction (including redirected stdin), restoring its original mode on exit.
 
 # 23. CLI and base identity
 
@@ -1019,7 +1022,7 @@ and 8B WAV samples.
 A full U44.0.3 repair against the original Steam base provided another real end-to-end validation:
 
 ```text
-19/19 B.Cache manifests verified by captured H.Cache
+19/19 B.Cache manifests verified by captured H.Cache.bin
 489,082 unique target manifest objects
 488,768 unchanged base objects
 314 changed/new objects
@@ -1068,13 +1071,13 @@ replace matching-build EXE evidence with hard-coded mappings.
 # 26. U45 / future-build validation
 
 1. Preserve the untouched Steam base, incomplete NCT target patch, matching
-   executable, original H.Cache/B.Cache/Packages objects, NCT capture and
+   executable, original H.Cache.bin/B.Cache/Packages objects, NCT capture and
    current-session OpenWF logs.
 2. Run `--extract-metadata <new-output-dir>` on base and updated installation
    separately (or `--extract-packages <output.bin>` for just root Packages).
    Compare actual TOC versions, cache framing, hash/type metadata, and captured
    executable mappings.
-3. Check retained H.Cache/B.Cache payloads: structure, versions, exact entry
+3. Check retained H.Cache.bin/B.Cache payloads: structure, versions, exact entry
    consumption, family/hash coverage and namespace ownership. Check original
    B.Cache section ordering and info fields with real samples.
 4. Read the actual Packages version. Verify seeded offsets and complete entity
@@ -1093,7 +1096,7 @@ Preserve separate components and source ordinals, raw bytes on decode failure,
 and actual report errors. Missing optional files and unsupported experimental
 diagnostics are not extraction failures.
 
-For retained decoded H.Cache, verify MD5 over SHCC preamble + payload after
+For retained decoded H.Cache.bin, verify MD5 over SHCC preamble + payload after
 the embedded 16-byte hash. A valid header may be reframed as uncompressed SHCC;
 embedded hash stays identical while container CRC32C and size can differ.
 Require one header chunk ending at the footer. Report independently verified
