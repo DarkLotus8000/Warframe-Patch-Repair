@@ -91,6 +91,7 @@ ANSI_RESET = "\x1b[0m"
 ENABLE_PROCESSED_OUTPUT = 0x0001
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _COLOR_SUPPORT: dict[int, bool] = {}
+_CONSOLE_LOCK = threading.RLock()
 
 ManifestAssetKey = tuple[str, str, str]
 ManifestRepairResult = tuple[str, str | None, str | None, int | None]
@@ -145,16 +146,18 @@ def print_warning(message: str, *, prefix: str | None = None, file=None) -> None
     stream = file or sys.stdout
     message = _single_line_console_text(message)
     warning = _color("WARNING:", ANSI_YELLOW, stream)
-    if prefix:
-        print(f"{prefix} {warning} {message}", file=stream)
-    else:
-        print(f"{warning} {message}", file=stream)
+    with _CONSOLE_LOCK:
+        if prefix:
+            print(f"{prefix} {warning} {message}", file=stream)
+        else:
+            print(f"{warning} {message}", file=stream)
 
 def print_retry(attempt: int, message: str, display_name: str) -> None:
     token = _color("[Retry]", ANSI_YELLOW, sys.stdout)
     message = _single_line_console_text(message)
     display_name = _single_line_console_text(display_name)
-    print(f"{token} {attempt}/{HTTP_ATTEMPTS} | {message} | {display_name}")
+    with _CONSOLE_LOCK:
+        print(f"{token} {attempt}/{HTTP_ATTEMPTS} | {message} | {display_name}")
 
 def _http_status_color(status: int) -> str | None:
     if 200 <= status < 300 and status != 206:
@@ -272,7 +275,7 @@ def _disk_volume_key(path: Path) -> str:
 def _check_cancelled() -> None:
     event = getattr(_WORKER_CONTEXT, "cancel_event", None)
     if event is not None and event.is_set():
-        raise CancelledError("Download cancelled by user")
+        raise CancelledError("Repair cancelled by user")
 
 @contextmanager
 def _download_worker_context(
@@ -294,7 +297,8 @@ def _worker_message(message: str, *, warning: bool = False) -> None:
         if warning:
             print_warning(message)
         else:
-            print(message, flush=True)
+            with _CONSOLE_LOCK:
+                print(message, flush=True)
         return
     with progress.message_scope():
         if warning:
@@ -790,6 +794,13 @@ class OverallDownloadProgress:
             self.files_completed += 1
             self._render(force=True)
 
+    def exclude_local(self, planned_size: int) -> None:
+        # A planned download may instead be resolved by a verified local object.
+        with self._lock:
+            self.total = max(0, self.total - planned_size)
+            self.files_total = max(0, self.files_total - 1)
+            self._render(force=True)
+
     def rollback_attempt(self) -> None:
         with self._lock:
             active = self._active.pop(threading.get_ident(), None)
@@ -871,8 +882,7 @@ H_CACHE_FILE_RE = re.compile(
 )
 
 OPENWF_404_RE = re.compile(
-    r"\bGET\s+(?P<path>/(?:0(?:_[A-Za-z0-9]+)?|9|A)/?\S*!"
-    r"[0-9A-Fa-f]+_[A-Za-z0-9+\-]+)\s+404(?:\s|$)"
+    r"\bGET\s+(?P<path>/(?:0(?:_[A-Za-z0-9]+)?|9|A)/\S+)\s+404(?:\s|$)"
 )
 CDN_OBJECT_RE = re.compile(
     r"^/(?P<namespace>0(?:_[A-Za-z0-9]+)?|9|A)"
@@ -900,11 +910,16 @@ def _ordered_worker_map(function, items, workers: int):
             yield function(item)
         return
 
+    cancel_event = threading.Event()
+
     def work(item):
         _WORKER_CONTEXT.quiet_progress = True
+        _WORKER_CONTEXT.cancel_event = cancel_event
         try:
+            _check_cancelled()
             return function(item)
         finally:
+            del _WORKER_CONTEXT.cancel_event
             del _WORKER_CONTEXT.quiet_progress
 
     items = iter(items)
@@ -934,6 +949,7 @@ def _ordered_worker_map(function, items, workers: int):
                     pending.append(submit(item))
                 yield result
         finally:
+            cancel_event.set()
             for future in pending:
                 future.cancel()
 
@@ -952,6 +968,7 @@ class UnsupportedPackagesVersionError(RepairError):
 class UnsupportedPackagesLayoutError(RepairError):
     """The one integrity-valid Packages.bin cannot be parsed by the validated layout."""
 
+# EXE type extraction cache scope
 @dataclass(frozen=True, slots=True)
 class TypePatternRow:
     type_id: int
@@ -1302,6 +1319,7 @@ class _WarframeTypeExtractor:
         last = self.text_lo
         try:
             for match in signature.finditer(self.img, self.text_lo, self.text_hi):
+                _check_cancelled()
                 getter = match.start()
                 if getter - last >= 1024 * 1024:
                     progress.update(getter - last)
@@ -1470,6 +1488,7 @@ class _WarframeTypeExtractor:
             for match in re.compile(rb"\xE8").finditer(self.img, self.text_lo, self.text_hi):
                 site = match.start()
                 if site - last >= 1024 * 1024:
+                    _check_cancelled()
                     progress.update(site - last)
                     last = site
                 if site + 5 > self.text_hi:
@@ -1555,12 +1574,17 @@ def extract_type_tables_from_exe(exe_path: Path, *, workers: int = 1) -> ExeType
             f"Unexpected Warframe executable analysis failure for {exe_path}: {detail}"
         ) from exc
 
+# End EXE type extraction cache scope
 def _type_cache_key(exe_path: Path) -> str:
     digest = hashlib.sha256()
-    # Invalidate on any repair-script change, dependency update or executable
-    # byte change. The cache is optional, not part of correctness evidence.
-    with Path(__file__).open("rb") as source:
-        digest.update(hashlib.file_digest(source, "sha256").digest())
+    # Scope invalidation to the extractor and its table schema. Download,
+    # progress and cache-comparison fixes need not reanalyze the same executable.
+    digest.update(b"WFPR EXE type tables v2\0")
+    source = Path(__file__).read_bytes()
+    _, start, rest = source.partition(b"\n# EXE type extraction cache scope\n")
+    extractor, end, _ = rest.partition(b"\n# End EXE type extraction cache scope\n")
+    # Fall back to the full script if the marked section is absent.
+    digest.update(extractor if start and end else source)
     for dependency in ("capstone", "pefile"):
         try:
             revision = package_version(dependency)
@@ -1893,30 +1917,32 @@ class TypeResolver:
 def scan_existing_content_objects(content_root: Path) -> list[ObservedObject]:
     observations: list[ObservedObject] = []
     progress = ActivityProgress("Scanning patch")
+    pending = [(str(content_root), "")]
     try:
-        for path in content_root.rglob("*"):
-            # Most directories and unrelated loose files cannot be CDN objects.
-            # Reject their names before asking the filesystem for file metadata.
-            if "!" not in path.name:
-                continue
-            try:
-                relative = path.relative_to(content_root).as_posix()
-            except ValueError:
-                continue
-            match = CONTENT_OBJECT_RE.fullmatch(relative)
-            if match is None or not path.is_file():
-                continue
-            observations.append(
-                ObservedObject(
-                    namespace=match.group("namespace"),
-                    logical_path=match.group("logical"),
-                    type_id=int(match.group("type"), 16),
-                    expected_hash=match.group("hash"),
-                    path=path,
-                )
-            )
-            if len(observations) == 1 or len(observations) % 128 == 0:
-                progress.update(len(observations), detail=relative)
+        while pending:
+            directory, prefix = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    relative = prefix + entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append((entry.path, relative + "/"))
+                        continue
+                    if "!" not in entry.name:
+                        continue
+                    match = CONTENT_OBJECT_RE.fullmatch(relative)
+                    if match is None or not entry.is_file():
+                        continue
+                    observations.append(
+                        ObservedObject(
+                            namespace=match.group("namespace"),
+                            logical_path=match.group("logical"),
+                            type_id=int(match.group("type"), 16),
+                            expected_hash=match.group("hash"),
+                            path=Path(entry.path),
+                        )
+                    )
+                    if len(observations) == 1 or len(observations) % 128 == 0:
+                        progress.update(len(observations), detail=relative)
     except OSError as exc:
         raise RepairError(f"Could not scan existing OpenWF Content objects: {exc}") from exc
     finally:
@@ -2186,9 +2212,10 @@ class Oodle:
                 library = self._load()
         function = library.OodleLZ_Decompress
 
-        if not isinstance(compressed, bytes):
-            compressed = bytes(compressed)
-        source = ctypes.create_string_buffer(compressed, len(compressed))
+        # Oodle treats its input as read-only and receives its explicit size.
+        # Keep the owning Python object alive instead of duplicating the input.
+        source = (ctypes.c_char_p(compressed) if isinstance(compressed, bytes)
+                  else (ctypes.c_char * len(compressed)).from_buffer(compressed))
         destination = ctypes.create_string_buffer(output_size)
         result = int(
             function(
@@ -2204,11 +2231,14 @@ class Oodle:
     def decompress(self, compressed: bytes | bytearray, expected_size: int) -> bytes:
         # Independent native calls can overlap in multicore repair mode.
         # Direct/compatibility callers can retain serialized decoding.
+        _check_cancelled()
         if self._parallel:
             raw, result = self._decompress_call(compressed, expected_size)
         else:
             with self._decompress_lock:
+                _check_cancelled()
                 raw, result = self._decompress_call(compressed, expected_size)
+        _check_cancelled()
         if result != expected_size:
             raise RepairError(
                 f"Oodle decompression returned {result} bytes; expected {expected_size}."
@@ -2216,7 +2246,7 @@ class Oodle:
         return raw[:expected_size]
 
 def _chunk_header(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     offset: int,
 ) -> tuple[int, int, int, int, int]:
     if offset + 9 > len(data):
@@ -2243,6 +2273,7 @@ def _decompress_oodle_payload(
                 if progress_name is not None and expected_size >= VERIFY_PROGRESS_MIN_BYTES else None)
     try:
         while len(output) < expected_size:
+            _check_cancelled()
             if offset + 8 > len(payload):
                 raise RepairError("Truncated Oodle block header.")
 
@@ -2290,7 +2321,7 @@ def _decompress_oodle_payload(
     return bytes(output)
 
 def _decode_chunk(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     offset: int,
     oodle: Oodle,
     *,
@@ -2324,7 +2355,7 @@ SHCC_PREAMBLE = b"SHCC\x1F\x00\x00\x00"
 SHCC_EMPTY_CHUNKS = bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00")
 
 def _unwrap_outer_compressed_shcc(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     oodle: Oodle,
     *,
     progress_name: str | None = None,
@@ -2353,7 +2384,7 @@ def _unwrap_outer_compressed_shcc(
     return inner
 
 def shcc_header_and_hash(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     oodle: Oodle,
     *,
     progress_name: str | None = None,
@@ -2389,13 +2420,14 @@ def shcc_header_and_hash(
     return header, header[:16]
 
 def validate_shcc(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     expected_b64m_hash: str,
     oodle: Oodle,
     *,
     progress_name: str | None = None,
 ) -> None:
-    outer_wrapped = not data.startswith(SHCC_PREAMBLE)
+    _check_cancelled()
+    outer_wrapped = data[:len(SHCC_PREAMBLE)] != SHCC_PREAMBLE
     if outer_wrapped:
         inner = _unwrap_outer_compressed_shcc(
             data,
@@ -2422,7 +2454,7 @@ def validate_shcc(
         )
 
 def verify_shcc(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     expected_b64m_hash: str,
     oodle: Oodle,
     *,
@@ -2476,7 +2508,9 @@ def parse_manifest_header(header: bytes):
                 f"Unreasonable cache-manifest {section} entry count: {count}."
             )
 
-        for _ in range(count):
+        for entry_index in range(count):
+            if entry_index % 1024 == 0:
+                _check_cancelled()
             if offset + 4 > len(header):
                 raise RepairError("Truncated cache-manifest path length.")
             path_size = struct.unpack_from("<I", header, offset)[0]
@@ -2598,10 +2632,8 @@ def h_cache_files(content_root: Path) -> list[tuple[Path, int]]:
         raise RepairError(f"Could not enumerate {directory}: {exc}") from exc
 
     for path in children:
-        if not path.is_file():
-            continue
         match = H_CACHE_FILE_RE.fullmatch(path.name)
-        if match is not None:
+        if match is not None and path.is_file():
             found.append((path, int(match.group("type"), 16)))
     return found
 
@@ -2654,6 +2686,11 @@ def _decode_h_cache_object(
     *,
     progress_name: str,
 ) -> HCacheIndex:
+    if data[:8] == SHCC_PREAMBLE and len(data) >= 17:
+        decoded_size = struct.unpack_from("<I", data, 9)[0]
+        if decoded_size > H_CACHE_MAX_RESPONSE_BYTES:
+            raise RepairError(f"H.Cache decoded header exceeds safe size limit of "
+                              f"{_format_bytes(H_CACHE_MAX_RESPONSE_BYTES)}.")
     header, _ = shcc_header_and_hash(
         data, oodle, progress_name=progress_name, single_header=True
     )
@@ -2835,6 +2872,8 @@ def complete_target_manifests_from_h_cache(
     content_root: Path,
     manifests: list[tuple[Path, re.Match[str]]],
     oodle: Oodle,
+    *,
+    workers: int = 1,
 ) -> ManifestCoverageResult:
     matched = _matching_h_cache_index(content_root, manifests, oodle)
     if matched is None:
@@ -2863,28 +2902,32 @@ def complete_target_manifests_from_h_cache(
         + (f" | recovering {len(missing)} missing" if missing else " | complete")
     )
 
-    for logical_path, target_hash in missing:
+    def recover(item):
+        logical_path, target_hash = item
         expected_hash = b64m_encode(target_hash)
         name = cache_name(logical_path, manifest_type, expected_hash, "0")
-        status, detail, http_status = repair_object(
-            content_root=content_root,
-            name=name,
-            expected_hash=expected_hash,
-            oodle=oodle,
-            label="Manifest",
+        return name, repair_object(
+            content_root=content_root, name=name, expected_hash=expected_hash,
+            oodle=oodle, label="Manifest",
         )
-        if status in {"present", "downloaded", "repaired"}:
-            if status != "present":
-                action = "Repaired" if status == "repaired" else "Downloaded"
-                print(
-                    f"{http_status_label(http_status or 200)} [H.Cache {action}] {name} | "
-                    f"{_single_line_console_text(detail or 'DE CDN')}"
-                )
-            continue
-        raise RepairError(
-            f"Could not recover target manifest {name}: "
-            f"{_single_line_console_text(detail or 'unknown error')}"
-        )
+
+    results = _ordered_worker_map(recover, missing, min(workers, len(missing)))
+    try:
+        for name, (status, detail, http_status) in results:
+            if status in {"present", "downloaded", "repaired"}:
+                if status != "present":
+                    action = "Repaired" if status == "repaired" else "Downloaded"
+                    _worker_message(
+                        f"{http_status_label(http_status or 200)} [H.Cache {action}] {name} | "
+                        f"{_single_line_console_text(detail or 'DE CDN')}"
+                    )
+                continue
+            raise RepairError(
+                f"Could not recover target manifest {name}: "
+                f"{_single_line_console_text(detail or 'unknown error')}"
+            )
+    finally:
+        results.close()
 
     completed = manifest_files(content_root)
     completed_paths = {"/" + path.name.split("!", 1)[0] for path, _match in completed}
@@ -2922,10 +2965,8 @@ def manifest_files(content_root: Path) -> list[tuple[Path, re.Match[str]]]:
         raise RepairError(f"Could not enumerate {directory}: {exc}") from exc
 
     for path in children:
-        if not path.is_file():
-            continue
         match = MANIFEST_RE.fullmatch(path.name)
-        if match is None:
+        if match is None or not path.is_file():
             continue
 
         identity = (match.group("kind"), match.group("suffix"))
@@ -3234,7 +3275,7 @@ def download_asset(
 
 def atomic_write(
     path: Path,
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     *,
     progress_label: str = "Saving",
     display_name: str | None = None,
@@ -3299,16 +3340,15 @@ def atomic_write(
                 raise
             # fdopen now owns fd. Never close its old descriptor number again:
             # another download thread could already have reused that number.
-            with handle:
-                view = memoryview(data)
+            with handle, memoryview(data) as view:
                 for offset in range(0, len(view), 1024 * 1024):
                     _check_cancelled()
-                    chunk = view[offset:offset + 1024 * 1024]
-                    written = handle.write(chunk)
-                    if written != len(chunk):
-                        raise OSError(
-                            f"short write: expected {len(chunk)} bytes, wrote {written}"
-                        )
+                    with view[offset:offset + 1024 * 1024] as chunk:
+                        written = handle.write(chunk)
+                        if written != len(chunk):
+                            raise OSError(
+                                f"short write: expected {len(chunk)} bytes, wrote {written}"
+                            )
                     if progress is not None:
                         progress.update(written)
 
@@ -3419,6 +3459,8 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
     read_offset = struct.Struct("<q").unpack_from
     unpack = TOC_ENTRY.unpack_from
     for offset in range(0, len(records), TOC_ENTRY.size):
+        if offset % (TOC_ENTRY.size * 4096) == 0:
+            _check_cancelled()
         if read_offset(records, offset)[0] == -1:
             _, _, _, _, _, parent_index, raw_name = unpack(records, offset)
             name = _decode_toc_name(raw_name)
@@ -3450,10 +3492,12 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
 
     cache_path = toc_path.with_suffix(".cache")
 
-    for (
+    for index, (
         cache_offset, timestamp, compressed_len, length, _reserved,
         parent_dir_index, raw_name,
-    ) in TOC_ENTRY.iter_unpack(records):
+    ) in enumerate(TOC_ENTRY.iter_unpack(records)):
+        if index % 4096 == 0:
+            _check_cancelled()
         if cache_offset == -1 or timestamp == 0:
             # Directories were resolved in the first pass; deleted/duplicate
             # entries need not have usable live-file metadata.
@@ -3569,6 +3613,7 @@ def _decode_cache_entry(
                 if progress_name is not None and entry.length >= VERIFY_PROGRESS_MIN_BYTES else None)
     try:
         while len(output) < entry.length:
+            _check_cancelled()
             compressed_len, decompressed_len = _warframe_block_lens(raw, pos)
 
             if compressed_len == 0 and decompressed_len == 0:
@@ -3687,7 +3732,7 @@ def _native_crc32c_available() -> bool:
     )
 
 def crc32c(
-    data: bytes | bytearray,
+    data: bytes | bytearray | mmap.mmap,
     *,
     end: int | None = None,
     progress_name: str | None = None,
@@ -3706,8 +3751,11 @@ def crc32c(
     try:
         if _native_crc32c_available():
             checksum = _google_crc32c.Checksum()
-            source = data if isinstance(data, bytes) else memoryview(data)
+            # mmap slices are already bytes; do not retain an exported view
+            # that could prevent closing the mapping on cancellation.
+            source = memoryview(data) if isinstance(data, bytearray) else data
             for start in range(0, limit, 1024 * 1024):
+                _check_cancelled()
                 stop = min(limit, start + 1024 * 1024)
                 checksum.update(bytes(source[start:stop]))
                 if progress is not None:
@@ -3717,6 +3765,7 @@ def crc32c(
         crc = 0xFFFFFFFF
         table = CRC32C_TABLE
         for start in range(0, limit, 1024 * 1024):
+            _check_cancelled()
             stop = min(limit, start + 1024 * 1024)
             for byte in data[start:stop]:
                 crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
@@ -3987,6 +4036,7 @@ class BaseHeaderCache:
             errors = Counter()
             type_errors = Counter()
             for group, data, incomplete in batch:
+                _check_cancelled()
                 metadata = []
                 for entry, raw in data:
                     try:
@@ -4087,6 +4137,21 @@ class BaseHeaderCache:
                 f"{_plural(total, 'entry', 'entries')}; hashes still usable."
             )
 
+@contextmanager
+def _local_object_data(path: Path):
+    """Verify large existing objects without allocating a file-sized Python buffer."""
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size >= VERIFY_PROGRESS_MIN_BYTES:
+            try:
+                mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                pass
+            else:
+                with mapped:
+                    yield mapped
+                return
+        yield stream.read()
+
 def repair_object(
     *,
     content_root: Path,
@@ -4110,41 +4175,30 @@ def repair_object(
             with overall_progress.message_scope():
                 print(message)
         else:
-            print(message)
+            _worker_message(message)
     elif existed:
         try:
-            existing = destination.read_bytes()
-        except OSError as exc:
-            message = f"[{label} check failed] {name} | {_single_line_console_text(exc)}"
+            with _local_object_data(destination) as existing:
+                validate_shcc(
+                    existing, expected_hash, oodle,
+                    progress_name=name if overall_progress is None else None,
+                )
+        except (OSError, RepairError) as exc:
+            if isinstance(exc, OSError):
+                message = f"[{label} check failed] {name} | {_single_line_console_text(exc)}"
+            else:
+                message = (f"[{label} repairing] Existing asset is invalid: {name} | "
+                           f"{_single_line_console_text(exc)}")
             if overall_progress is not None:
                 with overall_progress.message_scope():
                     print(message)
             else:
-                print(message)
+                _worker_message(message)
         else:
-            try:
-                validate_shcc(
-                    existing,
-                    expected_hash,
-                    oodle,
-                    progress_name=name if overall_progress is None else None,
-                )
-            except RepairError as exc:
-                message = (
-                    f"[{label} repairing] Existing asset is invalid: {name} | "
-                    f"{_single_line_console_text(exc)}"
-                )
-                if overall_progress is not None:
-                    with overall_progress.message_scope():
-                        print(message)
-                else:
-                    print(message)
-            else:
-                return "present", None, None
-            finally:
-                # A rejected existing object can be large. Do not retain it
-                # throughout the replacement transfer and verification.
-                del existing
+            return "present", None, None
+        finally:
+            # Release small read buffers before fetching any replacement.
+            existing = None
 
     saved = False
     try:
@@ -4192,10 +4246,16 @@ def extract_openwf_missing_objects(log_path: Path) -> tuple[list[str], int, bool
                     session_found = True
                 match = OPENWF_404_RE.search(line)
                 if match is not None:
-                    path = match.group("path")
-                    all_objects.add(path)
-                    if session_found:
-                        current_objects[path] = None
+                    # The trace can contain URL-encoded CDN names. Decode once,
+                    # without treating a literal base64 '+' as a space.
+                    try:
+                        path = urllib.parse.unquote(match.group("path").partition("?")[0], errors="strict")
+                    except UnicodeDecodeError:
+                        path = ""
+                    if CDN_OBJECT_RE.fullmatch(path) and not any(ord(c) < 32 or ord(c) == 127 for c in path):
+                        all_objects.add(path)
+                        if session_found:
+                            current_objects[path] = None
                 if index % 4096 == 0:
                     progress.update(index, extra=f"{len(current_objects)} current 404s")
     except OSError as exc:
@@ -4826,9 +4886,11 @@ def _parse_packages_v46_entity_table(
     """
     offset = table_offset
     parents: dict[str, str] = {}
+    parent_pool: dict[str, str] = {}
     seen = 0
     directory_blocks = 0
     n = len(data)
+    unpack_u32 = struct.Struct("<I").unpack_from
 
     def require(size: int, what: str) -> None:
         if size < 0 or offset + size > n:
@@ -4837,18 +4899,22 @@ def _parse_packages_v46_entity_table(
     def read_u32(what: str) -> int:
         nonlocal offset
         require(4, what)
-        value = struct.unpack_from("<I", data, offset)[0]
+        value = unpack_u32(data, offset)[0]
         offset += 4
         return value
 
     def read_text(what: str, *, max_len: int = 65536) -> str:
         nonlocal offset
-        size = read_u32(f"{what} length")
+        if offset + 4 > n:
+            raise RepairError(f"Truncated Packages.bin v46 while reading {what} length.")
+        size = unpack_u32(data, offset)[0]
         if size > max_len:
             raise RepairError(f"Unreasonable Packages.bin v46 {what} length: {size}.")
-        require(size, what)
-        raw = data[offset:offset + size]
-        offset += size
+        start = offset + 4
+        offset = start + size
+        if offset > n:
+            raise RepairError(f"Truncated Packages.bin v46 while reading {what}.")
+        raw = data[start:offset]
         if b"\x00" in raw:
             raise RepairError(f"Embedded NUL in Packages.bin v46 {what}.")
         # Renovice's verified v46 decoder treats these fields as byte strings
@@ -4881,8 +4947,9 @@ def _parse_packages_v46_entity_table(
 
             for _ in range(type_count):
                 filename = read_text("file name")
-                require(3, "entity metadata")
                 offset += 3
+                if offset > n:
+                    raise RepairError("Truncated Packages.bin v46 while reading entity metadata.")
                 base = read_text("parent type")
 
                 if collect_parents:
@@ -4893,9 +4960,15 @@ def _parse_packages_v46_entity_table(
                         parent = base
                     else:
                         parent = directory + base
+                    # Common parent classes often occur thousands of times.
+                    # Share their strings without an unbounded secondary index.
+                    if len(parent_pool) < 4096:
+                        parent = parent_pool.setdefault(parent, parent)
+                    else:
+                        parent = parent_pool.get(parent, parent)
                     parents[full_path] = parent
-                seen += 1
 
+            seen += type_count
             if seen - last_report >= 2048:
                 progress.update(seen)
                 last_report = seen
@@ -5180,10 +5253,8 @@ def _find_packages_objects(content_root: Path) -> list[tuple[Path, re.Match[str]
         raise RepairError(f"Could not enumerate captured Packages.bin objects in {directory}: {exc}") from exc
 
     for path in entries:
-        if not path.is_file():
-            continue
         match = PACKAGES_OBJECT_RE.fullmatch(path.name)
-        if match is not None:
+        if match is not None and path.is_file():
             found.append((path, match))
 
     found.sort(key=lambda item: item[0].name.casefold())
@@ -5554,28 +5625,11 @@ def repair_manifest_asset(
     invalid_exact: tuple[Path, str] | None = None
     if exact_object is not None:
         try:
-            existing = exact_object.path.read_bytes()
-        except OSError as exc:
-            message = (
-                f"[{label} check failed] {exact_object.path} | "
-                f"{_single_line_console_text(exc)}"
-            )
-            if overall_progress is not None:
-                with overall_progress.message_scope():
-                    print(message)
-            else:
-                print(message)
-        else:
-            try:
+            with _local_object_data(exact_object.path) as existing:
                 validate_shcc(
-                    existing,
-                    asset.hash_b64,
-                    oodle,
+                    existing, asset.hash_b64, oodle,
                     progress_name=exact_object.path.name if overall_progress is None else None,
                 )
-            except RepairError as exc:
-                invalid_exact = (exact_object.path, _single_line_console_text(exc))
-            else:
                 try:
                     existing_name = exact_object.path.relative_to(source_content_root).as_posix()
                 except ValueError:
@@ -5586,27 +5640,26 @@ def repair_manifest_asset(
                     return "failed", _single_line_console_text(exc), existing_name, None
                 if destination != exact_object.path:
                     try:
-                        atomic_write(
-                            destination,
-                            existing,
-                            progress_label="Copying",
-                            display_name=existing_name,
-                        )
+                        atomic_write(destination, existing, progress_label="Copying",
+                                     display_name=existing_name)
                     except (OSError, RepairError) as exc:
                         return "failed", f"could not copy existing patch object: {_single_line_console_text(exc)}", existing_name, None
-                    return (
-                        "copied",
-                        f"existing patch object 0x{exact_object.type_id:X}",
-                        existing_name,
-                        None,
-                    )
-                return (
-                    "present",
-                    f"existing patch object 0x{exact_object.type_id:X}",
-                    existing_name,
-                    None,
-                )
-            del existing
+                    status = "copied"
+                else:
+                    status = "present"
+                return status, f"existing patch object 0x{exact_object.type_id:X}", existing_name, None
+        except OSError as exc:
+            message = (f"[{label} check failed] {exact_object.path} | "
+                       f"{_single_line_console_text(exc)}")
+            if overall_progress is not None:
+                with overall_progress.message_scope():
+                    print(message)
+            else:
+                print(message)
+        except RepairError as exc:
+            invalid_exact = (exact_object.path, _single_line_console_text(exc))
+        finally:
+            existing = None
 
     type_id, source = _resolve_manifest_asset_type_with_fallbacks(
         asset,
@@ -5635,6 +5688,17 @@ def repair_manifest_asset(
         overall_progress=overall_progress,
         invalid_exact=invalid_exact,
     )
+    if status == "failed" and openwf_type_hint is not None and openwf_type_hint != type_id:
+        fallback_name = cache_name(asset.logical_path, openwf_type_hint, asset.hash_b64, asset.namespace)
+        fallback_status, fallback_detail, fallback_http = repair_object(
+            content_root=content_root, name=fallback_name, expected_hash=asset.hash_b64,
+            oodle=oodle, label=label, expected_size=asset.cdn_size if overall_progress is not None else None,
+            overall_progress=overall_progress, invalid_exact=invalid_exact,
+        )
+        if fallback_status == "failed":
+            fallback_detail = f"{fallback_detail or 'fallback failed'}; initial {name}: {detail or status}"
+        status, detail, http_status = fallback_status, fallback_detail, fallback_http
+        name, source = fallback_name, "exact current-session OpenWF 404 fallback"
     if detail is None:
         return status, source, name, http_status
     if source:
@@ -5659,49 +5723,37 @@ def _manifest_asset_download_preflight(
     invalid_exact_path: Path | None = None
     if exact_object is not None:
         try:
-            existing = exact_object.path.read_bytes()
-        except OSError:
-            invalid_exact_path = exact_object.path
-        else:
-            if verify_shcc(existing, asset.hash_b64, oodle):
-                try:
-                    existing_name = exact_object.path.relative_to(content_root).as_posix()
-                except ValueError:
-                    # With a final-results consumer, export the already verified
-                    # bytes now instead of reopening and verifying the source later.
-                    if source_content_root is None:
-                        return False, None
+            with _local_object_data(exact_object.path) as existing:
+                if verify_shcc(existing, asset.hash_b64, oodle):
                     try:
-                        existing_name = exact_object.path.relative_to(source_content_root).as_posix()
+                        existing_name = exact_object.path.relative_to(content_root).as_posix()
                     except ValueError:
-                        return False, None
+                        if source_content_root is None:
+                            return False, None
+                        try:
+                            existing_name = exact_object.path.relative_to(source_content_root).as_posix()
+                        except ValueError:
+                            return False, None
+                        try:
+                            destination = local_path(content_root, existing_name)
+                            atomic_write(destination, existing, progress_label="Copying",
+                                         display_name=existing_name)
+                        except (OSError, RepairError) as exc:
+                            return False, ("failed", _single_line_console_text(exc), existing_name, None)
+                        return False, ("copied", f"existing patch object 0x{exact_object.type_id:X}",
+                                       existing_name, None)
                     try:
                         destination = local_path(content_root, existing_name)
-                        atomic_write(destination, existing, progress_label="Copying",
-                                     display_name=existing_name)
-                    except (OSError, RepairError) as exc:
+                    except RepairError as exc:
                         return False, ("failed", _single_line_console_text(exc), existing_name, None)
-                    return False, ("copied", f"existing patch object 0x{exact_object.type_id:X}",
-                                   existing_name, None)
-                try:
-                    destination = local_path(content_root, existing_name)
-                except RepairError as exc:
-                    return False, (
-                        "failed",
-                        _single_line_console_text(exc),
-                        existing_name,
-                        None,
-                    )
-                if destination == exact_object.path:
-                    return False, (
-                        "present",
-                        f"existing patch object 0x{exact_object.type_id:X}",
-                        existing_name,
-                        None,
-                    )
-                return False, None
-            invalid_exact_path = exact_object.path
-            del existing
+                    if destination == exact_object.path:
+                        return False, ("present", f"existing patch object 0x{exact_object.type_id:X}",
+                                       existing_name, None)
+                    return False, None
+        except OSError:
+            pass
+        invalid_exact_path = exact_object.path
+        existing = None
 
     type_id, source = _resolve_manifest_asset_type_with_fallbacks(
         asset,
@@ -5726,11 +5778,11 @@ def _manifest_asset_download_preflight(
     if not destination.is_file():
         return True, None
     try:
-        existing = destination.read_bytes()
+        with _local_object_data(destination) as existing:
+            if verify_shcc(existing, asset.hash_b64, oodle):
+                return False, ("present", source, name, None)
     except OSError:
-        return True, None
-    if verify_shcc(existing, asset.hash_b64, oodle):
-        return False, ("present", source, name, None)
+        pass
     return True, None
 
 def plan_manifest_downloads(
@@ -5823,10 +5875,7 @@ def _manifest_result_message(
         if http_status is not None and detail == f"HTTP {http_status}"
         else f" | {_single_line_console_text(detail or 'unknown error')}"
     )
-    return (
-        f"[Failed]{http} {asset.namespace}{asset.logical_path} "
-        f"| hash {asset.hash_b64}{reason}"
-    )
+    return f"[Failed]{http} {display_name}{reason}"
 
 def repair_planned_manifest_downloads(
     assets: list[ManifestAsset],
@@ -5860,7 +5909,7 @@ def repair_planned_manifest_downloads(
         with _download_worker_context(cancel_event, overall_progress):
             _check_cancelled()
             asset_key = asset.key
-            return asset_key, repair_manifest_asset(
+            result = repair_manifest_asset(
                 asset,
                 content_root=content_root,
                 source_content_root=source_content_root,
@@ -5876,6 +5925,9 @@ def repair_planned_manifest_downloads(
                 openwf_type_hint=openwf_hints.get(asset_key),
                 overall_progress=overall_progress,
             )
+            if result[0] in {"present", "copied"}:
+                overall_progress.exclude_local(asset.cdn_size)
+            return asset_key, result
 
     def report_finished(
         asset: ManifestAsset,
@@ -6058,20 +6110,6 @@ def _openwf_type_hints(objects: list[str]) -> dict[ManifestAssetKey, int]:
             ambiguous.add(key)
     return hints
 
-def _strip_manifest_404s(
-    objects: list[str],
-    manifest_keys: set[ManifestAssetKey],
-) -> list[str]:
-    remaining: list[str] = []
-    for request_path in objects:
-        match = CDN_OBJECT_RE.fullmatch(request_path)
-        if match is None:
-            continue
-        key = (match.group("namespace"), match.group("logical"), match.group("hash"))
-        if key not in manifest_keys:
-            remaining.append(request_path)
-    return remaining
-
 def _create_stripped_output_root(requested: Path | None = None) -> Path:
     if requested is not None:
         candidate = requested.expanduser()
@@ -6228,6 +6266,7 @@ def run(
             manifest_evidence_root,
             manifests,
             oodle,
+            workers=download_workers,
         )
         manifests = manifest_coverage.manifests
         print(f"Manifests: {len(manifests)}")
@@ -6421,7 +6460,7 @@ def run(
         )
     openwf_hints = _openwf_type_hints(openwf_objects)
     del manifest_assets
-    repair_asset_keys = _matching_manifest_keys(repair_assets, _requested_manifest_keys(openwf_objects))
+    remaining_openwf = dict.fromkeys(openwf_objects)
     manifest_404_hint_count = 0
 
     stripped_output_root: Path | None = None
@@ -6537,7 +6576,11 @@ def run(
                 ),
                 openwf_type_hint=openwf_hints.get(asset_key),
             )
-        status, detail, _resolved_name, _http_status = result
+        status, detail, resolved_name, _http_status = result
+        if resolved_name is not None:
+            # Hashes do not encode the type. Only suppress a request whose exact
+            # object name was handled by the manifest stage.
+            remaining_openwf.pop("/" + resolved_name, None)
         if detail and "exact current-session OpenWF 404 fallback" in detail:
             manifest_404_hint_count += 1
 
@@ -6563,10 +6606,8 @@ def run(
         if status != "present" and not already_reported:
             print(_manifest_result_message(asset, result), flush=True)
 
-    openwf_objects = _strip_manifest_404s(
-        openwf_objects, repair_asset_keys
-    )
-    del downloaded_results, preflight_results, repair_asset_keys
+    openwf_objects = list(remaining_openwf)
+    del downloaded_results, preflight_results, remaining_openwf
 
     if log_path is not None:
         print()
@@ -6596,35 +6637,37 @@ def run(
     openwf_repaired = 0
     openwf_failed = 0
 
-    for request_path in openwf_objects:
+    def recover_openwf(request_path):
         match = CDN_OBJECT_RE.fullmatch(request_path)
         if match is None:
-            continue
-
-        expected_hash = match.group("hash")
+            return None
         name = request_path.lstrip("/")
-
-        status, detail, http_status = repair_object(
-            content_root=repair_content_root,
-            name=name,
-            expected_hash=expected_hash,
-            oodle=oodle,
-            label="OpenWF",
+        return name, repair_object(
+            content_root=repair_content_root, name=name,
+            expected_hash=match.group("hash"), oodle=oodle, label="OpenWF",
         )
 
-        if status == "present":
-            openwf_present += 1
-        elif status == "downloaded":
-            openwf_downloaded += 1
-            print(f"[OpenWF {_color('200', ANSI_GREEN, sys.stdout)}] {name}", flush=True)
-        elif status == "repaired":
-            openwf_repaired += 1
-            print(f"[OpenWF {_color(str(http_status or 200), ANSI_GREEN, sys.stdout)}] [Repaired] {name} | {_single_line_console_text(detail)}", flush=True)
-        else:
-            openwf_failed += 1
-            http = f" {http_status_label(http_status)}" if http_status is not None and http_status != 200 else ""
-            reason = "" if http_status is not None and detail == f"HTTP {http_status}" else f" | {_single_line_console_text(detail)}"
-            print(f"[OpenWF failed]{http} {name}{reason}")
+    results = _ordered_worker_map(recover_openwf, openwf_objects, min(download_workers, len(openwf_objects)))
+    try:
+        for result in results:
+            if result is None:
+                continue
+            name, (status, detail, http_status) = result
+            if status == "present":
+                openwf_present += 1
+            elif status == "downloaded":
+                openwf_downloaded += 1
+                _worker_message(f"[OpenWF {_color('200', ANSI_GREEN, sys.stdout)}] {name}")
+            elif status == "repaired":
+                openwf_repaired += 1
+                _worker_message(f"[OpenWF {_color(str(http_status or 200), ANSI_GREEN, sys.stdout)}] [Repaired] {name} | {_single_line_console_text(detail)}")
+            else:
+                openwf_failed += 1
+                http = f" {http_status_label(http_status)}" if http_status is not None and http_status != 200 else ""
+                reason = "" if http_status is not None and detail == f"HTTP {http_status}" else f" | {_single_line_console_text(detail)}"
+                _worker_message(f"[OpenWF failed]{http} {name}{reason}")
+    finally:
+        results.close()
 
     print()
     if oodle.path is not None:

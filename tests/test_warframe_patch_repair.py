@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 from concurrent.futures import CancelledError
 import importlib.util
 import io
@@ -386,6 +387,27 @@ class SeededPackagesTests(unittest.TestCase):
                 self.assertEqual(repair._locate_packages_seeded(data), (47, 1, offset))
                 with self.assertRaises(repair.UnsupportedPackagesVersionError):
                     repair._read_packages_parent_index(data)
+
+    def test_shared_parent_strings_preserve_paths_and_validation(self):
+        def field(value):
+            return struct.pack("<I", len(value)) + value
+
+        payload = bytearray()
+        for directory in (b"/Lotus/A/", b"/Lotus/B/"):
+            payload += field(directory) + b"\0" + struct.pack("<I", 3)
+            for filename, parent in ((b"One", b"/Lotus/SharedParent"), (b"Two", b"/Lotus/SharedParent"),
+                                     (b"Three", b"RelativeParent")):
+                payload += field(filename) + bytes(3) + field(parent)
+        parents, blocks, end = repair._parse_packages_v46_entity_table(bytes(payload), 0, 6, collect_parents=True)
+        self.assertEqual((blocks, end), (2, len(payload)))
+        self.assertEqual(parents["/Lotus/A/Three"], "/Lotus/A/RelativeParent")
+        self.assertEqual(parents["/Lotus/B/Three"], "/Lotus/B/RelativeParent")
+        self.assertIs(parents["/Lotus/A/One"], parents["/Lotus/B/Two"])
+        self.assertEqual(repair._parse_packages_v46_entity_table(bytes(payload), 0, 6, collect_parents=False),
+                         ({}, 2, len(payload)))
+        with self.assertRaisesRegex(repair.RepairError, "Embedded NUL"):
+            repair._parse_packages_v46_entity_table(bytes(payload).replace(b"One", b"O\0e"),
+                                                    0, 6, collect_parents=True)
 
     def test_seeded_truncated_table_is_rejected(self):
         data, _ = self.fixture()
@@ -1110,6 +1132,23 @@ class OptionalExeExtractionTests(unittest.TestCase):
                 repair.extract_type_tables_from_exe(Path("Warframe.x64.exe"))
 
 class ParallelOodleTests(unittest.TestCase):
+    def test_native_input_buffers_preserve_embedded_nuls_without_copy(self):
+        decoder = repair.Oodle()
+        decoder._library = Mock()
+
+        def decompress(source, input_len, destination, output_len, *_):
+            self.assertEqual(ctypes.string_at(source, input_len), b"\x8c\0A")
+            ctypes.memmove(destination, b"DATA", output_len)
+            return output_len
+
+        decoder._library.OodleLZ_Decompress.side_effect = decompress
+        for compressed in (b"\x8c\0A", bytearray(b"\x8c\0A")):
+            with self.subTest(data_type=type(compressed)), patch.object(
+                repair.ctypes, "create_string_buffer", wraps=ctypes.create_string_buffer
+            ) as allocate:
+                self.assertEqual(decoder.decompress(compressed, 4), b"DATA")
+                allocate.assert_called_once_with(4)
+
     def test_independent_decode_calls_can_overlap_when_enabled(self):
         decoder = repair.Oodle(parallel=True)
         barrier = threading.Barrier(2, timeout=3)
@@ -1166,6 +1205,21 @@ class TypeCacheTests(unittest.TestCase):
                 self.assertEqual(repair.cached_exe_type_tables(exe, cache), (tables, False))
                 self.assertEqual(extract.call_count, 3)
                 self.assertEqual(len(list(cache.glob("*.json"))), 2)
+
+    def test_cache_identity_tracks_extractor_source_not_unrelated_repair_code(self):
+        def source(extractor, unrelated):
+            return (b"unrelated before\n# EXE type extraction cache scope\n" + extractor
+                    + b"\n# End EXE type extraction cache scope\n" + unrelated)
+
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "Warframe.x64.exe"
+            exe.write_bytes(b"identical executable")
+            with patch.object(Path, "read_bytes", return_value=source(b"extractor v1", b"download v1")) as read:
+                first = repair._type_cache_key(exe)
+                read.return_value = source(b"extractor v1", b"download v2")
+                self.assertEqual(first, repair._type_cache_key(exe))
+                read.return_value = source(b"extractor v2", b"download v2")
+                self.assertNotEqual(first, repair._type_cache_key(exe))
 
     def test_type_cache_write_failure_does_not_prevent_analysis(self):
         tables = repair.ExeTypeTables((), {"/Lotus/Test": 0x44})
@@ -1645,6 +1699,15 @@ class HCacheCompletionTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIn("hash differs", reason)
 
+    def test_h_cache_decoded_size_limit_prevents_oversized_decompression(self):
+        body = repair.SHCC_PREAMBLE + struct.pack("<BII", 2, repair.H_CACHE_MAX_RESPONSE_BYTES + 1, 1)
+        body += b"\0\x52"
+        data = body + struct.pack("<I", repair.crc32c(body))
+        decoder = Mock()
+        with self.assertRaisesRegex(repair.RepairError, "decoded header exceeds safe size limit"):
+            repair._decode_h_cache_object(data, decoder, progress_name="H.Cache")
+        decoder.decompress.assert_not_called()
+
     def test_h_cache_object_requires_valid_embedded_self_hash(self) -> None:
         header = bytearray(self._header([("/B.Cache.Windows.bin", bytes(range(16)))]))
         embedded = repair.hashlib.md5(repair.SHCC_PREAMBLE + header[16:]).digest()
@@ -1724,6 +1787,27 @@ class HCacheCompletionTests(unittest.TestCase):
                 f"0/B.Cache.Windows_de.bin!E_{repair.b64m_encode(german)}",
             ],
         )
+
+    def test_missing_manifests_download_in_parallel_after_target_verification(self):
+        digest = bytes(range(16))
+        entries = {"/B.Cache.Windows.bin": digest, "/B.Cache.Dx11.bin": bytes(16),
+                   "/B.Cache.Dx12.bin": bytes([1]) * 16}
+        barrier = threading.Barrier(2, timeout=3)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "0").mkdir()
+            (root / "0" / f"B.Cache.Windows.bin!E_{repair.b64m_encode(digest)}").write_bytes(b"fixture")
+            manifests = repair.manifest_files(root)
+
+            def recover(**kwargs):
+                barrier.wait()
+                repair.local_path(root, kwargs["name"]).write_bytes(b"fixture")
+                return "downloaded", "CDN", 200
+
+            with patch.object(repair, "_matching_h_cache_index", return_value=(repair.HCacheIndex(13, entries), 0xE)), \
+                    patch.object(repair, "repair_object", side_effect=recover), redirect_stdout(io.StringIO()):
+                result = repair.complete_target_manifests_from_h_cache(root, manifests, object(), workers=2)
+            self.assertEqual((result.state, result.recovered, len(result.manifests)), ("verified-recovered", 2, 3))
 
     def test_h_cache_completion_reports_unverified_when_target_cannot_be_proven(self) -> None:
         digest = bytes(range(16))
@@ -1819,7 +1903,7 @@ class HCacheCompletionTests(unittest.TestCase):
             with patch.object(
                 repair,
                 "complete_target_manifests_from_h_cache",
-                side_effect=lambda _root, manifests, _oodle: repair.ManifestCoverageResult(
+                side_effect=lambda _root, manifests, _oodle, **_kwargs: repair.ManifestCoverageResult(
                     manifests, "unverified"
                 ),
             ), patch.object(
@@ -2104,6 +2188,56 @@ class HCacheCompletionTests(unittest.TestCase):
         requested = repair._requested_manifest_keys([second_req])
         self.assertEqual(repair._matching_manifest_keys(assets, requested), {second.key})
 
+    def test_direct_openwf_recovery_retains_different_type_requests_and_uses_workers(self):
+        digest = bytes(range(16))
+        asset = repair.ManifestAsset("0", "packed", "/Temp/FontCache/Test.bin", digest, 1)
+        names = [repair.cache_name(asset.logical_path, t, asset.hash_b64, "0") for t in (0x44, 0x45, 0x46)]
+        barrier = threading.Barrier(2, timeout=3)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            content = root / "OpenWF" / "Content"
+            directory = content / "0"
+            directory.mkdir(parents=True)
+            (directory / f"B.Cache.Windows.bin!E_{asset.hash_b64}").write_bytes(b"fixture")
+            existing = content / names[0]
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(ShccOodleTests._direct_shcc(digest))
+            log = root / "trace.log"
+            log.write_text("Using log file: current\n" + "\n".join(f"GET /{n} 404" for n in names))
+
+            def recover(**kwargs):
+                barrier.wait()
+                return "downloaded", "CDN", 200
+
+            with patch.object(repair, "complete_target_manifests_from_h_cache",
+                              side_effect=lambda _root, manifests, _oodle, **_kwargs:
+                              repair.ManifestCoverageResult(manifests, "verified-complete")), \
+                    patch.object(repair, "collect_manifest_assets", return_value=([asset], 0)), \
+                    patch.object(repair, "repair_object", side_effect=recover) as direct, \
+                    redirect_stdout(io.StringIO()) as output:
+                result = repair.run(root, None, openwf_log=log, patch_types_only=True, download_workers=2)
+            self.assertEqual(result, 0)
+            self.assertEqual({call.kwargs["name"] for call in direct.call_args_list}, set(names[1:]))
+            self.assertIn("Remaining unique hashed asset 404s for direct recovery: 2", output.getvalue())
+
+    def test_openwf_url_decoding_preserves_plus_and_deduplicates_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "trace.log"
+            path.write_text("\n".join([
+                "Using log file: old",
+                "GET /0/Lotus/With%20Space%21E_AB%2BCD 404",
+                "Using log file: current",
+                "GET /0/Lotus/With%20Space!E_AB+CD 404",
+                "GET /0/Lotus/With%20Space%21E_AB%2BCD?retry=1 404",
+                "GET /0/Lotus/Encoded%2520!E_AAAA 404",
+                "GET /0/Lotus/Invalid%00!E_AAAA 404",
+                "GET /0/NotAnObject 404",
+            ]))
+            requests, ignored, found = repair.extract_openwf_missing_objects(path)
+            self.assertEqual(requests, ["/0/Lotus/With Space!E_AB+CD", "/0/Lotus/Encoded%20!E_AAAA"])
+            self.assertEqual((ignored, found), (0, True))
+            self.assertTrue(repair.cdn_url(requests[0][1:]).endswith("/0/Lotus/With%20Space!E_AB%2BCD"))
+
     def test_openwf_404s_are_scoped_to_latest_session_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             log_path = Path(temp) / "trace.log"
@@ -2211,6 +2345,32 @@ class ShccOodleTests(unittest.TestCase):
         self.assertEqual(actual_digest, digest)
         repair.validate_shcc(data, repair.b64m_encode(digest), object())
 
+    def test_mapped_existing_shcc_verification_and_export(self):
+        digest = bytes(range(16))
+        data = self._direct_shcc(digest)
+        with tempfile.TemporaryDirectory() as temp, patch.object(repair, "VERIFY_PROGRESS_MIN_BYTES", 1):
+            root = Path(temp)
+            source = root / "source.bin"
+            destination = root / "copy.bin"
+            source.write_bytes(data)
+            with repair._local_object_data(source) as mapped:
+                self.assertIsInstance(mapped, repair.mmap.mmap)
+                repair.validate_shcc(mapped, repair.b64m_encode(digest), object())
+                repair.atomic_write(destination, mapped, show_progress=False)
+            self.assertTrue(mapped.closed)
+            self.assertEqual(destination.read_bytes(), data)
+            with self.assertRaisesRegex(repair.RepairError, "SHCC hash mismatch"):
+                with repair._local_object_data(source) as mapped:
+                    repair.validate_shcc(mapped, repair.b64m_encode(bytes(16)), object())
+            self.assertTrue(mapped.closed)
+            with patch.object(repair.os, "replace", side_effect=OSError("save failed")):
+                with self.assertRaisesRegex(OSError, "save failed"):
+                    with repair._local_object_data(source) as mapped:
+                        repair.atomic_write(destination, mapped, show_progress=False)
+            self.assertTrue(mapped.closed)
+            self.assertEqual(destination.read_bytes(), data)
+            self.assertEqual(list(root.glob(".wfpr-*.tmp")), [])
+
     def test_direct_shcc_corrupted_crc_is_rejected(self) -> None:
         data = bytearray(self._direct_shcc(bytes(range(16))))
         data[-1] ^= 0x01
@@ -2225,6 +2385,16 @@ class ShccOodleTests(unittest.TestCase):
         data = body + struct.pack("<I", repair.crc32c(body))
         with self.assertRaisesRegex(repair.RepairError, "overlaps the footer"):
             repair.shcc_header_and_hash(data, object())
+
+    def test_mapped_wrapped_shcc_uses_same_crc_and_hash_verification(self):
+        digest = bytes(range(16))
+        data, decoder = self._outer_wrapped_shcc(digest)
+        with tempfile.TemporaryDirectory() as temp, patch.object(repair, "VERIFY_PROGRESS_MIN_BYTES", 1):
+            path = Path(temp) / "object"
+            path.write_bytes(data)
+            with repair._local_object_data(path) as mapped:
+                repair.validate_shcc(mapped, repair.b64m_encode(digest), decoder)
+            self.assertTrue(mapped.closed)
 
     def test_direct_shcc_wrong_expected_hash_is_rejected(self) -> None:
         digest = bytes(range(16))
@@ -2690,6 +2860,21 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                 self.assertGreaterEqual(wait.call_count, 2)
                 self.assertEqual(list(directory.glob(".wfpr-*.tmp")), [])
 
+    def test_patch_scan_uses_regular_objects_and_reports_enumeration_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "0" / "Lotus"
+            directory.mkdir(parents=True)
+            path = directory / "Asset.bin!E_AAAA"
+            path.write_bytes(b"fixture")
+            (directory / "Directory.bin!E_AAAA").mkdir()
+            (directory / "unrelated.bin").write_bytes(b"ignored")
+            objects = repair.scan_existing_content_objects(root)
+            self.assertEqual(objects, [repair.ObservedObject("0", "/Lotus/Asset.bin", 0xE, "AAAA", path)])
+            with patch.object(repair.os, "scandir", side_effect=OSError("access denied")):
+                with self.assertRaisesRegex(repair.RepairError, "Could not scan existing OpenWF"):
+                    repair.scan_existing_content_objects(root)
+
     def test_packages_enumeration_error_is_not_reported_as_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             content_root = Path(temp)
@@ -2798,6 +2983,38 @@ class DownloadPlanningTests(unittest.TestCase):
             ("present", "original base same-path CommonHeader type hint", name, None),
         )
         verifier.assert_called_once()
+
+    def test_parallel_work_cancels_running_tasks_after_failure(self):
+        barrier = threading.Barrier(2, timeout=3)
+        cancelled = threading.Event()
+
+        def work(number):
+            barrier.wait()
+            if number == 0:
+                raise repair.RepairError("first worker failed")
+            if repair._WORKER_CONTEXT.cancel_event.wait(3):
+                cancelled.set()
+                repair._check_cancelled()
+            self.fail("worker was not cancelled")
+
+        with self.assertRaisesRegex(repair.RepairError, "first worker failed"):
+            list(repair._ordered_worker_map(work, range(2), 2))
+        self.assertTrue(cancelled.is_set())
+
+    def test_unique_openwf_type_retries_failed_inferred_type(self):
+        asset = repair.ManifestAsset("0", "packed", "/Asset.bin", bytes(16), 1)
+        resolver = repair.TypeResolver(None, None, None)
+        with patch.object(repair, "repair_object", side_effect=[
+            ("failed", "HTTP 404", 404), ("downloaded", "CDN", 200)
+        ]) as recover:
+            result = repair.repair_manifest_asset(
+                asset, content_root=Path("patch"), source_content_root=Path("patch"),
+                oodle=object(), resolver=resolver, label="Completion", base_type_hint=0x44, openwf_type_hint=0x45
+            )
+        self.assertEqual(result[0], "downloaded")
+        self.assertIn("exact current-session OpenWF 404 fallback", result[1])
+        self.assertEqual([call.kwargs["name"] for call in recover.call_args_list],
+                         [repair.cache_name(asset.logical_path, t, asset.hash_b64, "0") for t in (0x44, 0x45)])
 
     def test_parallel_preflight_preserves_plan_order(self):
         assets = [repair.ManifestAsset("0", "packed", f"/{i}.bin", bytes(16), i + 1)
@@ -3309,6 +3526,20 @@ class DownloadPlanningTests(unittest.TestCase):
             self.assertEqual(result[0], "repaired")
             verify.assert_called_once()
             self.assertEqual(save.call_args.args[:2], (original, b"replacement"))
+
+    def test_planned_asset_verified_locally_is_removed_from_cdn_total(self):
+        asset = repair.ManifestAsset("0", "packed", "/Asset.bin", bytes(16), 100)
+        progress = repair.OverallDownloadProgress(100, 1)
+        with patch.object(repair, "repair_manifest_asset", return_value=("present", None, "asset", None)), \
+                redirect_stdout(io.StringIO()):
+            result = repair.repair_planned_manifest_downloads(
+                [asset], content_root=Path("patch"), source_content_root=Path("patch"),
+                oodle=object(), resolver=repair.TypeResolver(None, None, None), label="Completion",
+                base_type_hints={}, base_group_type_hints={}, openwf_hints={}, overall_progress=progress, workers=1,
+            )
+        self.assertEqual(result[asset.key][0], "present")
+        self.assertEqual((progress.completed, progress.total, progress.files_completed, progress.files_total),
+                         (0, 0, 0, 0))
 
     def test_overall_download_progress_rolls_back_retry_and_adjusts_total(self) -> None:
         with redirect_stdout(io.StringIO()):

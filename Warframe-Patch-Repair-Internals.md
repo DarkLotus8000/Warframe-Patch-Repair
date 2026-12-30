@@ -248,8 +248,8 @@ https://origin.warframe.com/origin/00000000/0/H.Cache.bin!E_--------------------
 
 Use the observed manifest type for older builds too. Prefer verified local H.Cache;
 fetch the official object only when local evidence is absent, unreadable or mismatched.
-Cap both local and streamed official inputs at 16 MiB, checking file size or
-Content-Length as well as actual bytes.
+Cap both local and streamed official inputs and the decoded header at 16 MiB,
+checking file size or Content-Length as well as actual bytes.
 
 The sentinel filename deliberately does not carry H.Cache's real object hash. The repairer
 therefore verifies its SHCC CRC32C and recomputes the embedded H-only object hash from the
@@ -742,8 +742,8 @@ Parent chains are followed with:
 
 The seeded path validates and collects parents in one traversal. The structural
 fallback dry-parses a candidate before collecting the mapping. Both require exact
-entity counts and at most 4096 unexplained trailing bytes; this guards against
-false-positive table starts, not against changes in the total file size.
+entity counts and at most 4096 unexplained trailing bytes. A bounded parent-string
+pool reduces repeated allocations without changing parent mappings.
 
 # 15. Packages.bin selection, ambiguity and version gating
 
@@ -880,22 +880,23 @@ Do not recursively select an executable from another build.
 
 The extractor scans bounded ranges of one mapped image, decodes the fixed
 RIP-relative extension getter directly, memoizes successful getter evaluations
-by function/platform, and reuses factory-to-vtable results. Optional
-`--type-cache DIRECTORY` stores completed tables under executable SHA-256,
-script SHA-256 and Capstone/pefile versions. Failed analysis is not cached.
-Without this option, no persistent cache I/O or additional executable hashing
-occurs.
+by function/platform, and reuses factory-to-vtable results. `TypeCache/` stores
+completed tables keyed by executable SHA-256, extractor source/schema and
+Capstone/pefile versions; unrelated repair changes do not invalidate them.
+`--no-type-cache` disables persistent caching and its executable hashing.
 
 # 17. OpenWF trace-log handling
 
 Optional `--openwf-log` supplies exact hashed 404 requests. Stream the log
 once; retain unique request names and reset ordered current-session requests
 at each `Using log file:` marker. No marker means no recovery candidates.
-Historical count excludes names also present in the latest session.
+Decode URL escapes once (preserving literal base64 `+`). Historical count
+excludes names also present in the latest session.
 
 Reject conflicting type hints for the same namespace/path/hash. Static
-resolution wins; remaining exact 404s outside the repair candidate set can
-go through direct recovery. Section filters apply to known manifest objects.
+resolution wins when successful; a failed inferred type may retry an unambiguous
+exact 404 type. Direct recovery excludes only complete object names already
+handled, retaining requests for a different type. Section filters still apply.
 Index only manifest paths actually requested in the log, not the entire
 manifest set.
 
@@ -913,8 +914,9 @@ source patch in this mode.
 - Preflight uses the normal exact-object/type/verification rules. Sum
   `info & 0x1FFFFFFF` for actual CDN candidates. Keep preflight and downloaded
   results separate; no merged result table or duplicate planned-key index.
-  Verified stripped exports may be copied from the preflight buffer; a planning
-  call without a result consumer remains read-only. Free rejected buffers before
+  Verified stripped exports may be copied from the same preflight buffer or mapping.
+  Large local objects are memory-mapped; Oodle uses existing input buffers.
+  A planning call without a result consumer remains read-only. Free rejected buffers before
   downloading replacements or retrying failed verification. No persistent
   verification cache based on timestamps.
 - CDN: `https://content.warframe.com/`. PyCURL/libcurl, up to 3 attempts,
@@ -926,8 +928,8 @@ source patch in this mode.
   references to response buffers. At most 2× active worker count pending download futures.
   Independent workers may each hold one response plus decode buffers. A thread-start
   failure cancels queued/running work and reports the need for a lower worker count.
-- `-w` limits workers across B.Cache parsing, base TOC parsing/decompression, EXE
-  analysis (two independent branches), read-only preflight and downloads. Default
+- `-w` limits workers across B.Cache recovery/parsing, base TOC parsing/decompression,
+  EXE analysis (two branches), read-only preflight and all CDN downloads. Default
   logical CPU count (1–1024); `-w 1` is sequential. Base archive reads stay ordered;
   decode work is bounded by batches. Single-table Packages parsing and stripped
   preflight writes remain sequential. Oodle initialization is synchronized; independent
@@ -935,14 +937,14 @@ source patch in this mode.
 - Aggregate progress tracks committed and active bytes, wire speed, ETA and file
   count. Active bytes are cumulative wire bytes minus settled-attempt bytes.
   Commit only after a successful atomic save; roll back provisional bytes
-  on retry or failed save. Adjust total for verified size discrepancies and
-  exclude direct OpenWF fallback objects whose sizes are unknown.
+  on retry or failed save. Adjust totals for verified size discrepancies or
+  planned assets resolved locally; exclude direct OpenWF fallback objects.
   Permanent result rows are emitted in deterministic path order without limiting
   worker scheduling. Suppress nested verify/save rows under aggregate progress;
   warnings and retry output use its message lock.
 - Ctrl+C sets a shared cancellation event, cancels queued futures and joins
-  active workers. Libcurl header/body/transfer callbacks, retry sleeps, disk
-  waits and write loops check cancellation. Native calls or OS syscalls may
+  active workers. Transfer callbacks, retry sleeps, disk waits, parse, CRC,
+  decompression and write loops check cancellation. Native calls or OS syscalls may
   finish first. CLI exit status 130.
 
 # 20. Atomic writes and disk space
