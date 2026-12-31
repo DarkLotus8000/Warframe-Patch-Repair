@@ -1670,8 +1670,11 @@ def _read_type_cache(path: Path, key: str) -> ExeTypeTables:
 def cached_exe_type_tables(exe_path: Path, cache_dir: Path, *, workers: int = 1) -> tuple[ExeTypeTables, bool]:
     """Reuse complete PE analysis across runs only for the same content and parser."""
     def extract():
-        return (extract_type_tables_from_exe(exe_path, workers=workers) if workers > 1
-                else extract_type_tables_from_exe(exe_path))
+        return (
+            extract_type_tables_from_exe(exe_path, workers=workers)
+            if workers > 1
+            else extract_type_tables_from_exe(exe_path)
+        )
 
     try:
         key = _type_cache_key(exe_path)
@@ -2253,8 +2256,11 @@ class Oodle:
 
         # Oodle treats its input as read-only and receives its explicit size.
         # Keep the owning Python object alive instead of duplicating the input.
-        source = (ctypes.c_char_p(compressed) if isinstance(compressed, bytes)
-                  else (ctypes.c_char * len(compressed)).from_buffer(compressed))
+        source = (
+            ctypes.c_char_p(compressed)
+            if isinstance(compressed, bytes)
+            else (ctypes.c_char * len(compressed)).from_buffer(compressed)
+        )
         destination = ctypes.create_string_buffer(output_size)
         result = int(
             function(
@@ -2308,8 +2314,11 @@ def _decompress_oodle_payload(
     output = bytearray()
     offset = 0
 
-    progress = (DownloadProgress(progress_name, expected_size, label="Decompressing", show_after=0.15)
-                if progress_name is not None and expected_size >= VERIFY_PROGRESS_MIN_BYTES else None)
+    progress = (
+        DownloadProgress(progress_name, expected_size, label="Decompressing", show_after=0.15)
+        if progress_name is not None and expected_size >= VERIFY_PROGRESS_MIN_BYTES
+        else None
+    )
     try:
         while len(output) < expected_size:
             _check_cancelled()
@@ -3663,8 +3672,11 @@ def _decode_cache_entry(
     output = bytearray()
     pos = 0
 
-    progress = (DownloadProgress(progress_name, entry.length, label="Decompressing", show_after=0.15)
-                if progress_name is not None and entry.length >= VERIFY_PROGRESS_MIN_BYTES else None)
+    progress = (
+        DownloadProgress(progress_name, entry.length, label="Decompressing", show_after=0.15)
+        if progress_name is not None and entry.length >= VERIFY_PROGRESS_MIN_BYTES
+        else None
+    )
     try:
         while len(output) < entry.length:
             _check_cancelled()
@@ -4281,8 +4293,11 @@ def repair_object(
         return "failed", _single_line_console_text(exc), None
     existed = destination.is_file()
 
-    invalid_reason = (invalid_exact[1] if invalid_exact is not None and destination == invalid_exact[0]
-                      else _rejected_local_reason(rejected, destination))
+    invalid_reason = (
+        invalid_exact[1]
+        if invalid_exact is not None and destination == invalid_exact[0]
+        else _rejected_local_reason(rejected, destination)
+    )
     if existed and invalid_reason is not None:
         message = f"[{label} repairing] Existing asset is invalid: {name} | {invalid_reason}"
         if overall_progress is not None:
@@ -4431,8 +4446,11 @@ def _write_research_export(
         raise FileExistsError(f"Research output already exists: {path}")
     _require_free_space(path.parent, size, path.name, reserve=reserve)
     path.parent.mkdir(parents=True, exist_ok=True)
-    progress = (DownloadProgress(path.name, size, label="Extracting", show_after=0.15)
-                if size >= VERIFY_PROGRESS_MIN_BYTES else None)
+    progress = (
+        DownloadProgress(path.name, size, label="Extracting", show_after=0.15)
+        if size >= VERIFY_PROGRESS_MIN_BYTES
+        else None
+    )
     digest = hashlib.sha256()
     written = 0
     created = False
@@ -5674,8 +5692,11 @@ def classify_manifest_against_base(
             metadata, had_read_error = base_cache.common_header_metadata(*key)
             yield group, metadata, had_read_error or base_cache.namespace_has_scan_errors(key[0])
 
-    groups = (base_cache.parallel_metadata(ordered, min(workers, len(assets)))
-              if workers > 1 and len(assets) > 1 else sequential_metadata())
+    groups = (
+        base_cache.parallel_metadata(ordered, min(workers, len(assets)))
+        if workers > 1 and len(assets) > 1
+        else sequential_metadata()
+    )
     progress = ActivityProgress("Comparing base", len(assets))
     try:
         items = ((asset, metadata, incomplete) for group, metadata, incomplete in groups for asset in group)
@@ -5736,8 +5757,11 @@ def repair_manifest_asset(
 ) -> ManifestRepairResult:
     exact_object = _existing_exact_object(resolver, asset)
     invalid_exact: tuple[Path, str] | None = None
-    rejected_reason = (_rejected_local_reason(rejected, exact_object.path)
-                       if exact_object is not None else None)
+    rejected_reason = (
+        _rejected_local_reason(rejected, exact_object.path)
+        if exact_object is not None
+        else None
+    )
     if exact_object is not None and rejected_reason is None:
         try:
             with _local_object_data(exact_object.path) as existing:
